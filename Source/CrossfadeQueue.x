@@ -93,11 +93,62 @@ static NSString *fadeHistory(void) {
 @protocol YTMUFetchInfo <NSObject>
 - (long long)result;
 - (double)mediaTimeToKickSabrPrefetch;
+- (id)incomingTransition;
+- (double)duration;
 @end
+
+// The protobuf accessor is resolved lazily. Limit the changed read to the
+// synchronous scheduling decision for the first upcoming crossfade, without
+// altering the endpoint or opting the entire playback manager out of limits.
+static _Thread_local int minimumLeadMs;
+static int (*readLimit)(id, SEL);
+static int fadeLimit(id config, SEL cmd) {
+    int limit = readLimit(config, cmd);
+    if (minimumLeadMs && limit >= 0 && limit < minimumLeadMs) {
+        recordFade("Lead old / new", 0, limit / 1000.0, minimumLeadMs / 1000.0);
+        return minimumLeadMs;
+    }
+    return limit;
+}
+
+static int leadForItem(id<YTMUFetchInfo> item) {
+    if (![item respondsToSelector:@selector(incomingTransition)]) return 0;
+    id<YTMUFetchInfo> transition = [item incomingTransition];
+    if (![transition isKindOfClass:NSClassFromString(@"YTCrossfadeTransition")] ||
+        ![transition respondsToSelector:@selector(duration)] || !YTMUCrossfadeQueueEnabled()) return 0;
+    double seconds = [transition duration];
+    if (!isfinite(seconds) || seconds < 1 || seconds > 12) return 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = NSClassFromString(@"YTISabrPrefetchEndpointConfig");
+        SEL sel = NSSelectorFromString(@"maximumAllowableTimeMsBeforePlaybackToPrefetch");
+        id probe = [[cls alloc] init];
+        if (![probe respondsToSelector:sel]) return;
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method || method_getNumberOfArguments(method) != 2) return;
+        char type[8] = {0};
+        method_getReturnType(method, type, sizeof(type));
+        if (type[0] != @encode(int)[0]) return;
+        readLimit = (int (*)(id, SEL))method_getImplementation(method);
+        class_replaceMethod(cls, sel, (IMP)fadeLimit, method_getTypeEncoding(method));
+    });
+    if (!readLimit) {
+        recordFade("Lead unavailable", 0, NAN, NAN);
+        return 0;
+    }
+    return (int)(ceil(seconds) + 10) * 1000;
+}
 
 %hook YTUpcomingPlaybackManager
 - (id)maybeStartPrefetchForPlayback:(id)item isFirstUpcomingPlayback:(BOOL)first {
-    id<YTMUFetchInfo> info = %orig;
+    int saved = minimumLeadMs;
+    minimumLeadMs = first ? leadForItem(item) : 0;
+    id<YTMUFetchInfo> info = nil;
+    @try {
+        info = %orig;
+    } @finally {
+        minimumLeadMs = saved;
+    }
     if (first && [info isKindOfClass:NSClassFromString(@"YTUpcomingPlaybackManagerPrefetchResultInfo")] &&
         [info respondsToSelector:@selector(result)]) {
         // In 9.51.1 result 8 follows installing the timed prefetch observer.
@@ -246,11 +297,11 @@ static id nextResponse(id items) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v11 | Left / fade in seconds\n"
+        @"Crossfade v12 | Left / fade in seconds\n"
         @"%@\n"
         @"Starts %u | Armed %u | Last %.2f s\n"
         @"Late %u | Seek late %u | Shortened %u\n"
-        @"Mismatch %u | Not ready %u\n"
+        @"Activation denied %u | Not ready %u\n"
         @"Mixer %u | Fade in %u | Out %u\n"
         @"Playback checks %u\n"
         @"Full path native %u | Enabled by tweak %u\n"
@@ -383,10 +434,39 @@ NSString *YTMUCrossfadeStatus(void) {
 
 %end
 
+// Mirror 9.51.1's exclusion checks for diagnostics only. Read identifiers
+// transiently for equality, never include them in the event history.
+static void explainExclusion(id current, id next) {
+    @try {
+        id a = [current valueForKey:@"playerData"];
+        id b = [next valueForKey:@"playerData"];
+        if (!a || !b) {
+            recordFade("Missing player data", 0, NAN, NAN);
+            return;
+        }
+        id x = [a valueForKey:@"trackAlbumMetadata"];
+        id y = [b valueForKey:@"trackAlbumMetadata"];
+        NSString *album = [x valueForKey:@"externalPlaylistId"];
+        if (album.length && [album isEqualToString:[y valueForKey:@"externalPlaylistId"]] &&
+            [[x valueForKey:@"hasTrackNumber"] boolValue] && [[y valueForKey:@"hasTrackNumber"] boolValue] &&
+            [[y valueForKey:@"trackNumber"] integerValue] == [[x valueForKey:@"trackNumber"] integerValue] + 1) {
+            recordFade("Album sequence", 0, NAN, NAN);
+            return;
+        }
+        NSString *path = @"playerConfig.audioConfig.crossfadeConfig.crossfadeBehavior";
+        int left = [[a valueForKeyPath:path] intValue];
+        int right = [[b valueForKeyPath:path] intValue];
+        recordFade("Excluded, modes", 0, left, right);
+    } @catch (NSException *exception) {
+        recordFade("Policy excluded", 0, NAN, NAN);
+    }
+}
+
 %hook YTMCrossfadeTransitionPolicy
 + (BOOL)isCrossfadeTransitionEnabledForCurrentPlayerResponse:(id)current upcomingPlayerResponse:(id)next {
     BOOL allowed = %orig;
     atomic_fetch_add(allowed ? &eligible : &excluded, 1);
+    if (!allowed) explainExclusion(current, next);
     return allowed;
 }
 %end
