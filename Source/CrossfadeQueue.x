@@ -411,8 +411,8 @@ static void displaySample(const char *event) {
     recordFade(event, sample, atomic_load(&handoffs), atomic_load(&pairedGains));
     recordFade("Active direct / nested", sample, diagAlias(diagRead(active, @"videoId")),
                diagAlias(diagRead(active, @"videoData.videoId")));
-    recordFade("Sequencer / content", sample, diagAlias(diagRead(session, @"activeVideo.videoId")),
-               diagAlias(diagRead(local, @"contentVideo.videoId")));
+    recordFade("Sequencer / content", sample, diagAlias(diagRead(session, @"activeVideo.videoData.videoId")),
+               diagAlias(diagRead(local, @"contentVideo.videoData.videoId")));
     recordFade("Player / transition", sample, diagAlias(diagRead(local, @"currentVideoID")),
                diagAlias(diagRead(local, @"playerTransition.videoID")));
     recordFade("Upcoming / owner next", sample, diagAlias(diagRead(local, @"upcomingPlayerTransition.videoID")),
@@ -431,6 +431,87 @@ static void displaySample(const char *event) {
                queue && queue == diagRead(sequenceOwner, @"queueController"));
 }
 
+// The mixer can change players without the timeline manager receiving the
+// clip switch. Only recover a single missed handoff for a verified clip pair.
+@protocol YTMUClipSwitch <NSObject>
+- (id)clipForMediaClip:(id)clip;
+- (void)queuePlayer:(id)player currentClipWillChangeFromClip:(id)oldClip toClip:(id)newClip
+    isPausedTransition:(BOOL)paused transitionType:(long long)type;
+- (void)queuePlayer:(id)player currentClipDidChangeFromClip:(id)oldClip toClip:(id)newClip
+    transitionType:(long long)type;
+@end
+
+static atomic_uint finishedGeneration, seekSerial, handoffSeek;
+static void recoverClipSwitch(unsigned generation, unsigned seek) {
+    id<YTMULocalQueue> local = localPlayer;
+    YTMUSequenceCheck *check = local ? objc_getAssociatedObject(local, &checkKey) : nil;
+    id<YTMULocalQueue> session = check.session;
+    if (!check || !generation || check.generation + 1 != generation ||
+        atomic_load(&handoffs) != generation || !YTMUCrossfadeQueueEnabled()) return;
+    if (atomic_load(&finishedGeneration) == generation || seek != atomic_load(&seekSerial) ||
+        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - atomic_load(&handoffTime) > 3000000000ULL) {
+        recordFade("Recovery expired or sequence finished", 0, NAN, NAN);
+        return;
+    }
+    id<YTMUSequenceOwner> owner = check.owner;
+    id oldVideo = check.video;
+    if (!owner || owner != sequenceOwner || [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
+        [local isMDXActive] || !oldVideo || [session activeVideo] != oldVideo ||
+        [local activeVideo] != oldVideo || [local contentVideo] != oldVideo) {
+        recordFade("Recovery session changed", 0, NAN, NAN);
+        return;
+    }
+    id<YTMUClipSwitch> manager = diagRead(session, @"playbackTimelineManager");
+    id player = diagRead(manager, @"queuePlayer");
+    id<YTMUClipSwitch> queue = diagRead(manager, @"clipQueue");
+    id timeline = [session upcomingPlaybackTimeline];
+    id current = [session activeVideoController];
+    id next = diagRead(timeline, @"contentVideoController");
+    id playing = diagRead(player, @"currentPlayerItem");
+    NSString *target = diagRead(next, @"videoData.videoId");
+    recordFade("Recovery mixer / target", 0, diagAlias(diagRead(playing, @"video.ID")), diagAlias(target));
+    if (![manager isKindOfClass:NSClassFromString(@"YTQueuePlaybackTimelineManager")] ||
+        ![player isKindOfClass:NSClassFromString(@"MLHAMMultiPlayer")] ||
+        ![queue respondsToSelector:@selector(clipForMediaClip:)] || !playing ||
+        !current || !next || current == next || !check.trackID.length ||
+        ![target isKindOfClass:NSString.class] || !target.length || [target isEqual:check.trackID] ||
+        ![target isEqual:[owner upcomingVideoID]] ||
+        ![target isEqual:diagRead(local, @"upcomingPlayerTransition.videoID")] ||
+        ![check.trackID isEqual:diagRead(owner, @"queueController.nowPlayingVideoID")]) {
+        recordFade("Recovery unverified player / timeline", 0, player != nil, timeline != nil);
+        return;
+    }
+    NSArray *clips = diagRead(queue, @"allClips");
+    if (![clips isKindOfClass:NSArray.class]) return;
+    id from = nil, to = nil;
+    unsigned sources = 0, targets = 0;
+    for (id clip in clips) {
+        id media = diagRead(clip, @"mediaClip");
+        if (!media || ![diagRead(clip, @"isContent") boolValue] || [queue clipForMediaClip:media] != clip) continue;
+        id controller = diagRead(clip, @"videoController");
+        if (controller == current) { from = media; sources++; }
+        if (controller == next && diagRead(clip, @"playbackTimeline") == timeline) {
+            id item = diagRead(clip, @"playerItem");
+            if (item && (item == playing || diagRead(item, @"realPlayerItem") == playing ||
+                diagRead(playing, @"realPlayerItem") == item)) {
+                to = media; targets++;
+            }
+        }
+    }
+    if (sources != 1 || targets != 1 || from == to) {
+        recordFade("Recovery clip matches old / playing", 0, sources, targets);
+        return;
+    }
+    if (atomic_load(&handoffs) != generation || atomic_load(&finishedGeneration) == generation ||
+        [session upcomingPlaybackTimeline] != timeline || diagRead(player, @"currentPlayerItem") != playing) return;
+    // 9.51.1 uses transition type 2 for overlapping playback. These are
+    // timeline notifications only. Never seek, start playback or tap Next.
+    recordFade("Recover missing clip switch", 0, diagAlias(check.trackID), diagAlias(target));
+    [manager queuePlayer:player currentClipWillChangeFromClip:from toClip:to isPausedTransition:NO transitionType:2];
+    [manager queuePlayer:player currentClipDidChangeFromClip:from toClip:to transitionType:2];
+    recordFade("Recovered player / expected", 0, diagAlias(diagRead(local, @"currentVideoID")), diagAlias(target));
+}
+
 // Observe the atomic mixer counter even if no corresponding UI callback
 // arrives. Never allocate or dispatch work inside the audio callback.
 static void watchHandoffs(void) {
@@ -442,6 +523,10 @@ static void watchHandoffs(void) {
         if (!current || current == seen) return;
         seen = current;
         displaySample("Mixer observed");
+        unsigned seek = atomic_load(&handoffSeek);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            recoverClipSwitch(current, seek);
+        });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if (atomic_load(&handoffs) == current) displaySample("After display check");
         });
@@ -652,6 +737,7 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
 }
 
 - (void)didFinishContentSequenceForVideoSequencer:(id)session {
+    atomic_store(&finishedGeneration, atomic_load(&handoffs));
     recordFade("Sequence finished", 0, NAN, NAN);
     %orig;
 }
@@ -676,6 +762,7 @@ void YTMURefreshQueueAfterFadeOff(void) {
 
 %hook YTSingleVideoSequencer
 - (void)seekToTime:(id)position toleranceBefore:(double)before toleranceAfter:(double)after seekSource:(int)source {
+    atomic_fetch_add(&seekSerial, 1);
     id<YTMUScrubSession> session = (id)self;
     id controller = [session respondsToSelector:@selector(activeVideoController)] ? [session activeVideoController] : nil;
     double left = secondsLeft(controller, position);
@@ -739,6 +826,14 @@ void YTMURefreshQueueAfterFadeOff(void) {
 %end
 
 %hook YTQueuePlaybackTimelineManager
+- (void)singleVideoController:(id)controller mediaPlayerWillSwitchFromClip:(id)oldClip toClip:(id)newClip isPausedTransition:(BOOL)paused transitionType:(long long)type {
+    recordFade("Timeline will switch type / clips", 0, type, (oldClip ? 1 : 0) + (newClip ? 2 : 0));
+    %orig;
+}
+- (void)singleVideoController:(id)controller mediaPlayerDidSwitchFromClip:(id)oldClip toClip:(id)newClip transitionType:(long long)type {
+    recordFade("Timeline did switch type / clips", 0, type, (oldClip ? 1 : 0) + (newClip ? 2 : 0));
+    %orig;
+}
 - (id)createPlayerItemForVideoController:(id)controller reloadContext:(id)context {
     id item = %orig;
     if (!item) atomic_fetch_add(&noItem, 1);
@@ -758,7 +853,7 @@ void YTMURefreshQueueAfterFadeOff(void) {
 NSString *YTMUCrossfadeReport(void) {
     displaySample("Report snapshot");
     return [NSString stringWithFormat:
-        @"Crossfade v20 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
+        @"Crossfade v21 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
         @"Anonymous IDs within this report. Zero means unavailable for IDs and titles.\n"
         @"Sample headers show handoff count / paired gains. Compare titles separately from track IDs.\n%@",
         (int)YTMUCrossfadeEnabled(), (long)YTMUCrossfadeDuration(), atomic_load(&handoffs),
@@ -767,7 +862,7 @@ NSString *YTMUCrossfadeReport(void) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v20 | Left / fade in seconds\n"
+        @"Crossfade v21 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
@@ -973,6 +1068,7 @@ static BOOL tryDualPlayback(id current, id next) {
     BOOL moved = %orig;
     if (outgoing && incoming && outgoing != incoming) {
         if (moved) {
+            atomic_store(&handoffSeek, atomic_load(&seekSerial));
             atomic_store(&handoffTime, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
             atomic_store(&lastGain[0], 0);
             atomic_store(&lastGain[1], 0);
