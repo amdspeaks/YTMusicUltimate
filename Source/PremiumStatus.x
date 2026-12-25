@@ -136,12 +136,6 @@ static BOOL YTMU(NSString *key) {
 }
 %end
 
-%hook YTQueueController
-- (void)promoteAutoplayItemsAtIndexPaths:(id)arg1 userTriggered:(BOOL)arg2 {
-    if (!YTMU(@"YTMUltimateIsEnabled")) %orig;
-}
-%end
-
 %hook YTPromoThrottleControllerImpl
 - (BOOL)canShowThrottledPromo {
     return YTMU(@"YTMUltimateIsEnabled") ? NO : %orig;

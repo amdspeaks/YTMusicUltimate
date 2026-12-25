@@ -46,13 +46,17 @@ static void prepare(id<MusicPreferences> prefs) {
     BOOL first = ![defaults boolForKey:initializedKey];
     if (!first && !seconds && !enabled) return;
     if (seconds) [defaults removeObjectForKey:pendingDuration];
-    if (enabled) [defaults removeObjectForKey:pendingEnabled];
     if (first) [defaults setBool:YES forKey:initializedKey];
     if (seconds || (first && originalDuration(prefs, @selector(crossfadeDuration)) <= 0))
         [prefs setCrossfadeDuration:bounded(seconds.integerValue)];
     if (enabled || first) {
         NSNumber *previous = enabled ?: [defaults objectForKey:lastEnabled];
-        [prefs setCrossfadeEnabled:previous ? previous.boolValue : YES];
+        BOOL next = previous ? previous.boolValue : YES;
+        // The setter can synchronously rebuild the active sequence. Publish
+        // the requested mode before callbacks evaluate the upcoming item.
+        [defaults setBool:next forKey:lastEnabled];
+        if (enabled) [defaults removeObjectForKey:pendingEnabled];
+        [prefs setCrossfadeEnabled:next];
     }
 }
 
@@ -89,10 +93,12 @@ NSInteger YTMUCrossfadeDuration(void) {
 }
 
 void YTMUSetCrossfadeEnabled(BOOL enabled) {
+    BOOL changed = YTMUCrossfadeEnabled() != enabled;
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:pendingEnabled];
     id<MusicPreferences> prefs = currentPrefs;
     if (prefs) (void)[prefs isCrossfadeEnabled];
     [NSNotificationCenter.defaultCenter postNotificationName:@"YTMU.Crossfade.Changed" object:nil];
+    if (changed && !enabled) YTMURefreshQueueAfterFadeOff();
 }
 
 void YTMUSetCrossfadeDuration(NSInteger seconds) {

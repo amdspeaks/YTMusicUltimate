@@ -292,6 +292,25 @@ static double secondsLeft(id<YTMUScrubSession> controller, id<YTMUScrubSession> 
     return fmax(0, length - time);
 }
 
+static __weak id<YTMUScrubSession> recentSequencer;
+
+void YTMURefreshQueueAfterFadeOff(void) {
+    // Let the settings callback remove incoming transitions before asking
+    // the same controller to reevaluate its queue. Never issue play or next.
+    id<YTMUScrubSession> session = recentSequencer;
+    if (!session || ![session respondsToSelector:@selector(activeVideoController)] ||
+        ![session respondsToSelector:@selector(restartPrefetchEvaluation)]) return;
+    __weak id controller = [session activeVideoController];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id current = controller;
+        if (!current || session != recentSequencer || YTMUCrossfadeQueueEnabled() ||
+            current != [session activeVideoController]) return;
+        objc_setAssociatedObject(current, &scrubKey, nil, OBJC_ASSOCIATION_RETAIN);
+        recordFade("Off, refresh queue", 0, NAN, NAN);
+        [session restartPrefetchEvaluation];
+    });
+}
+
 %hook YTSingleVideoSequencer
 - (void)seekToTime:(id)position toleranceBefore:(double)before toleranceAfter:(double)after seekSource:(int)source {
     id<YTMUScrubSession> session = (id)self;
@@ -318,9 +337,15 @@ static double secondsLeft(id<YTMUScrubSession> controller, id<YTMUScrubSession> 
 }
 
 - (void)setUpcomingPlaybacksInternal:(id)items {
+    recentSequencer = (id)self;
+    if (!YTMUCrossfadeQueueEnabled()) {
+        recordFade("Off, native queue", 0, [items isKindOfClass:NSArray.class] ? (double)[(NSArray *)items count] : NAN, NAN);
+        %orig;
+        return;
+    }
     NSMutableDictionary *context = NSThread.currentThread.threadDictionary;
     id saved = context[queueKey];
-    id candidate = YTMUCrossfadeQueueEnabled() ? nextResponse(items) : nil;
+    id candidate = nextResponse(items);
     if (candidate) {
         id<YTMUScrubSession> session = (id)self;
         id<YTMUScrubSession> active = [session respondsToSelector:@selector(activeVideoController)] ? [session activeVideoController] : nil;
@@ -365,7 +390,7 @@ static double secondsLeft(id<YTMUScrubSession> controller, id<YTMUScrubSession> 
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v15 | Left / fade in seconds\n"
+        @"Crossfade v16 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
@@ -455,7 +480,7 @@ NSString *YTMUCrossfadeStatus(void) {
     BOOL result = %orig;
     atomic_fetch_add(result ? &compatible : &incompatible, 1);
     id<YTMUQueueResponse> response = (id)self;
-    if (!result && NSThread.currentThread.threadDictionary[queueKey] == response &&
+    if (!result && NSThread.currentThread.threadDictionary[queueKey] == response && YTMUCrossfadeQueueEnabled() &&
         [response respondsToSelector:@selector(isLivePlayback)] && ![response isLivePlayback]) {
         // Allow the timeline manager to evaluate actual playability and
         // player format compatibility, without changing its decision.
@@ -468,6 +493,11 @@ NSString *YTMUCrossfadeStatus(void) {
 
 %hook YTPlayerPlayback
 - (void)setIncomingTransition:(id)transition {
+    if (transition && [transition isKindOfClass:NSClassFromString(@"YTCrossfadeTransition")] &&
+        !YTMUCrossfadeQueueEnabled()) {
+        %orig(nil);
+        return;
+    }
     if (transition) atomic_fetch_add(&playback, 1);
     %orig;
 }
@@ -475,6 +505,8 @@ NSString *YTMUCrossfadeStatus(void) {
 
 %hook MLHAMMultiPlayerItem
 - (void)setIncomingTransition:(id)transition {
+    if (transition && [transition isKindOfClass:NSClassFromString(@"MLAudioCrossfadeTransition")] &&
+        !YTMUCrossfadeQueueEnabled()) transition = nil;
     atomic_fetch_add(transition ? &engine : &cleared, 1);
     if (transition) {
         recordFade("Player item", traceNumber(self), NAN, NAN);
