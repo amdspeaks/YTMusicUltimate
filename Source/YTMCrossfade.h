@@ -5,5 +5,5 @@ BOOL YTMUCrossfadeEnabled(void);
 NSInteger YTMUCrossfadeDuration(void);
 void YTMUSetCrossfadeEnabled(BOOL enabled);
 void YTMUSetCrossfadeDuration(NSInteger seconds);
-NSInteger YTMUCrossfadePrefetchSeconds(void);
+BOOL YTMUCrossfadeQueueEnabled(void);
 NSString *YTMUCrossfadeStatus(void);
