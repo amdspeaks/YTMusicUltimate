@@ -29,6 +29,16 @@ static NSInteger bounded(NSInteger seconds) {
     return seconds <= 0 ? 5 : MIN(seconds, 12);
 }
 
+// The sequencer can query this while assembling a queue. Avoid re-entering
+// the native settings dispatcher or changing preferences on that path.
+NSInteger YTMUCrossfadePrefetchSeconds(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSNumber *on = [defaults objectForKey:pendingEnabled] ?: [defaults objectForKey:lastEnabled];
+    if (!available || !on.boolValue) return 0;
+    NSNumber *seconds = [defaults objectForKey:pendingDuration] ?: [defaults objectForKey:lastDuration];
+    return bounded(seconds.integerValue) + 8;
+}
+
 // The native preferences object belongs to the player. Queue edits made
 // before its first read, then let both settings screens use native storage.
 static void prepare(id<MusicPreferences> prefs) {

@@ -44,7 +44,7 @@
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 4) {
-        return YTMUCrossfadeAvailable() ? @"Overlap consecutive songs by 1 to 12 seconds." :
+        return YTMUCrossfadeAvailable() ? YTMUCrossfadeStatus() :
             @"Crossfade is unavailable in this version of YouTube Music.";
     }
     if (section == 3) {
