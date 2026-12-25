@@ -9,6 +9,8 @@
 // Its render callbacks must not touch preferences or schedule UI work.
 static _Thread_local unsigned mixDepth;
 static atomic_uint mixerCalls, fadeInSamples, fadeOutSamples;
+static atomic_uint trials, handoffs, handoffFailures, pairedGains;
+static _Atomic(uint64_t) lastGain[2];
 
 @protocol YTMUMixEffect <NSObject>
 - (NSUInteger)component;
@@ -21,6 +23,14 @@ static atomic_uint mixerCalls, fadeInSamples, fadeOutSamples;
         [(id<YTMUMixEffect>)self component] != 1) return %orig;
     double progress = (time - start) / (end - start);
     atomic_fetch_add_explicit(incoming ? &fadeInSamples : &fadeOutSamples, 1, memory_order_relaxed);
+    // Nearby gain calculations are evidence of mixing, not proof of audible output.
+    if (progress > 0 && progress < 1 && atomic_load_explicit(&handoffs, memory_order_relaxed)) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        atomic_store_explicit(&lastGain[!!incoming], now, memory_order_relaxed);
+        uint64_t other = atomic_load_explicit(&lastGain[!incoming], memory_order_relaxed);
+        if (other && now >= other && now - other <= 100000000ULL)
+            atomic_fetch_add_explicit(&pairedGains, 1, memory_order_relaxed);
+    }
     return (float)sin((incoming ? progress : 1.0 - progress) * M_PI_2);
 }
 %end
@@ -297,9 +307,11 @@ static id nextResponse(id items) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v12 | Left / fade in seconds\n"
+        @"Crossfade v13 | Left / fade in seconds\n"
+        @"Trials %u | Handoffs %u | Failed %u\n"
+        @"Paired gains within 100 ms %u\n"
         @"%@\n"
-        @"Starts %u | Armed %u | Last %.2f s\n"
+        @"Start calls %u | Armed %u | Last %.2f s\n"
         @"Late %u | Seek late %u | Shortened %u\n"
         @"Activation denied %u | Not ready %u\n"
         @"Mixer %u | Fade in %u | Out %u\n"
@@ -316,7 +328,8 @@ NSString *YTMUCrossfadeStatus(void) {
         @"Commits %u | Prefetch extensions %u\n"
         @"Eligible %u | Excluded %u\n"
         @"Drop requests %u | Rejections %u",
-        fadeHistory(), atomic_load(&started), atomic_load(&armed), atomic_load(&lastMs) / 1000.0,
+        atomic_load(&trials), atomic_load(&handoffs), atomic_load(&handoffFailures),
+        atomic_load(&pairedGains), fadeHistory(), atomic_load(&started), atomic_load(&armed), atomic_load(&lastMs) / 1000.0,
         atomic_load(&late), atomic_load(&seekLate), atomic_load(&shortened),
         atomic_load(&mismatch), atomic_load(&notReady),
         atomic_load(&mixerCalls), atomic_load(&fadeInSamples), atomic_load(&fadeOutSamples),
@@ -434,15 +447,16 @@ NSString *YTMUCrossfadeStatus(void) {
 
 %end
 
-// Mirror 9.51.1's exclusion checks for diagnostics only. Read identifiers
-// transiently for equality, never include them in the event history.
-static void explainExclusion(id current, id next) {
+// 9.51.1 requires behavior 2 on both songs. Only try the observed 0/0
+// case for distinct non-live tracks. Never force a player swap or alter
+// activation, buffering, route or clip identity checks in the mixer.
+static BOOL tryDualPlayback(id current, id next) {
     @try {
         id a = [current valueForKey:@"playerData"];
         id b = [next valueForKey:@"playerData"];
         if (!a || !b) {
             recordFade("Missing player data", 0, NAN, NAN);
-            return;
+            return NO;
         }
         id x = [a valueForKey:@"trackAlbumMetadata"];
         id y = [b valueForKey:@"trackAlbumMetadata"];
@@ -451,23 +465,52 @@ static void explainExclusion(id current, id next) {
             [[x valueForKey:@"hasTrackNumber"] boolValue] && [[y valueForKey:@"hasTrackNumber"] boolValue] &&
             [[y valueForKey:@"trackNumber"] integerValue] == [[x valueForKey:@"trackNumber"] integerValue] + 1) {
             recordFade("Album sequence", 0, NAN, NAN);
-            return;
+            return NO;
         }
         NSString *path = @"playerConfig.audioConfig.crossfadeConfig.crossfadeBehavior";
         int left = [[a valueForKeyPath:path] intValue];
         int right = [[b valueForKeyPath:path] intValue];
+        if (!left && !right && YTMUCrossfadeQueueEnabled() &&
+            [a respondsToSelector:@selector(isLivePlayback)] &&
+            [b respondsToSelector:@selector(isLivePlayback)] &&
+            ![(id<YTMUQueueResponse>)a isLivePlayback] && ![(id<YTMUQueueResponse>)b isLivePlayback]) {
+            NSString *fromID = [a valueForKeyPath:@"videoDetails.videoId"];
+            NSString *toID = [b valueForKeyPath:@"videoDetails.videoId"];
+            if (fromID.length && toID.length && ![fromID isEqualToString:toID]) {
+                atomic_fetch_add(&trials, 1);
+                recordFade("Dual player trial", 0, NAN, NAN);
+                return YES;
+            }
+        }
         recordFade("Excluded, modes", 0, left, right);
     } @catch (NSException *exception) {
         recordFade("Policy excluded", 0, NAN, NAN);
     }
+    return NO;
 }
 
 %hook YTMCrossfadeTransitionPolicy
 + (BOOL)isCrossfadeTransitionEnabledForCurrentPlayerResponse:(id)current upcomingPlayerResponse:(id)next {
     BOOL allowed = %orig;
     atomic_fetch_add(allowed ? &eligible : &excluded, 1);
-    if (!allowed) explainExclusion(current, next);
-    return allowed;
+    return allowed || tryDualPlayback(current, next);
+}
+%end
+
+%hook MLHAMMultiPlayerContextState
+- (BOOL)transitionActiveContextToBackground:(id)outgoing nextActiveContext:(id)incoming {
+    BOOL moved = %orig;
+    if (outgoing && incoming && outgoing != incoming) {
+        if (moved) {
+            atomic_store(&lastGain[0], 0);
+            atomic_store(&lastGain[1], 0);
+            atomic_fetch_add(&handoffs, 1);
+        } else {
+            atomic_fetch_add(&handoffFailures, 1);
+        }
+        recordFade(moved ? "Outgoing in background" : "Handoff refused", 0, NAN, NAN);
+    }
+    return moved;
 }
 %end
 
