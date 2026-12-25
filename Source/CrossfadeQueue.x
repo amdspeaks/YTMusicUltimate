@@ -53,7 +53,7 @@ typedef struct {
     const char *label;
     unsigned tag;
 } FadeEvent;
-enum { historySize = 20 };
+enum { historySize = 512 };
 static FadeEvent history[historySize];
 static unsigned cursor;
 static os_unfair_lock historyLock = OS_UNFAIR_LOCK_INIT;
@@ -80,10 +80,10 @@ static unsigned traceNumber(id object) {
     return tag.unsignedIntValue;
 }
 
-static NSString *fadeHistory(void) {
+static NSString *fadeHistory(unsigned limit) {
     FadeEvent copy[historySize];
     os_unfair_lock_lock(&historyLock);
-    unsigned count = MIN(cursor, (unsigned)historySize);
+    unsigned count = MIN(cursor, limit);
     for (unsigned i = 0; i < count; ++i)
         copy[i] = history[(cursor - count + i) % historySize];
     os_unfair_lock_unlock(&historyLock);
@@ -362,19 +362,167 @@ static NSString *activatedID(id<YTMUVideoIdentity> video) {
     return [identifier isKindOfClass:NSString.class] ? identifier : nil;
 }
 
+// Diagnostic samples run on the main thread, independently of the v19
+// activation checks. Only numeric aliases enter the event ring.
+static __weak id diagLocal, diagWatch, diagView, diagPublisher, diagQueue;
+static unsigned diagSample;
+static id diagRead(id object, NSString *path) {
+    @try {
+        for (NSString *key in [path componentsSeparatedByString:@"."]) {
+            if (![object respondsToSelector:NSSelectorFromString(key)]) return nil;
+            object = [object valueForKey:key];
+        }
+        return object;
+    } @catch (NSException *exception) { return nil; }
+}
+
+static unsigned diagAlias(id value) {
+    if (![value isKindOfClass:NSString.class] || ![value length]) return 0;
+    static NSMutableDictionary *aliases;
+    if (!aliases) aliases = [NSMutableDictionary new];
+    NSNumber *key = @([value hash]);
+    NSNumber *tag = aliases[key];
+    if (!tag && aliases.count < 2048) aliases[key] = tag = @(aliases.count + 1);
+    return tag.unsignedIntValue;
+}
+
+static unsigned diagTitle(id value) {
+    if ([value isKindOfClass:NSAttributedString.class]) value = [value string];
+    if (![value isKindOfClass:NSString.class]) {
+        NSArray *runs = diagRead(value, @"runsArray");
+        NSMutableString *text = [NSMutableString new];
+        if ([runs isKindOfClass:NSArray.class]) for (id run in runs) {
+            id part = diagRead(run, @"text");
+            if ([part isKindOfClass:NSString.class]) [text appendString:part];
+        }
+        value = text;
+    }
+    return diagAlias([value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+}
+
+static void displaySample(const char *event) {
+    if (!NSThread.isMainThread) return;
+    id local = diagLocal, watch = diagWatch, view = diagView;
+    id queue = diagRead(watch, @"queueController") ?: diagQueue ?: diagRead(sequenceOwner, @"queueController");
+    id active = diagRead(local, @"activeVideo");
+    id session = recentSequencer;
+    id label = diagRead(view, @"titleLabel");
+    unsigned sample = ++diagSample;
+    recordFade(event, sample, atomic_load(&handoffs), atomic_load(&pairedGains));
+    recordFade("Active direct / nested", sample, diagAlias(diagRead(active, @"videoId")),
+               diagAlias(diagRead(active, @"videoData.videoId")));
+    recordFade("Sequencer / content", sample, diagAlias(diagRead(session, @"activeVideo.videoId")),
+               diagAlias(diagRead(local, @"contentVideo.videoId")));
+    recordFade("Player / transition", sample, diagAlias(diagRead(local, @"currentVideoID")),
+               diagAlias(diagRead(local, @"playerTransition.videoID")));
+    recordFade("Upcoming / owner next", sample, diagAlias(diagRead(local, @"upcomingPlayerTransition.videoID")),
+               diagAlias(diagRead(sequenceOwner, @"upcomingVideoID")));
+    NSNumber *index = diagRead(queue, @"nowPlayingIndex");
+    recordFade("Queue / index", sample, diagAlias(diagRead(queue, @"nowPlayingVideoID")),
+               [index isKindOfClass:NSNumber.class] ? index.doubleValue : -1);
+    recordFade("Watch / publisher", sample, diagAlias(diagRead(watch, @"activeVideoID")),
+               diagAlias(diagRead(diagPublisher, @"currentVideoID")));
+    recordFade("Title active / queue", sample,
+               diagTitle(diagRead(active, @"playbackData.playerResponse.playerData.videoDetails.title")),
+               diagTitle(diagRead(queue, @"nowPlayingVideo.title")));
+    recordFade("Title watch / label", sample, diagTitle(diagRead(watch, @"videoTitle")),
+               diagTitle(diagRead(label, @"text") ?: diagRead(label, @"attributedText")));
+    recordFade("View attached / owner queue matches", sample, diagRead(view, @"window") != nil,
+               queue && queue == diagRead(sequenceOwner, @"queueController"));
+}
+
+// Observe the atomic mixer counter even if no corresponding UI callback
+// arrives. Never allocate or dispatch work inside the audio callback.
+static void watchHandoffs(void) {
+    static NSTimer *timer;
+    if (timer) return;
+    timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *unused) {
+        static unsigned seen;
+        unsigned current = atomic_load(&handoffs);
+        if (!current || current == seen) return;
+        seen = current;
+        displaySample("Mixer observed");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (atomic_load(&handoffs) == current) displaySample("After display check");
+        });
+        unsigned duration = MIN(12U, atomic_load(&lastMs) / 1000);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (duration + 1LL) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (atomic_load(&handoffs) == current) displaySample("After overlap");
+        });
+    }];
+    timer.tolerance = 0.1;
+}
+
+%hook YTQueueController
+- (void)setNowPlayingIndex:(NSUInteger)index {
+    %orig;
+    if (NSThread.isMainThread) {
+        diagQueue = self;
+        recordFade("Queue set index / ID", 0, index, diagAlias(diagRead(self, @"nowPlayingVideoID")));
+    }
+}
+%end
+
+%hook YTMWatchViewController
+- (void)queueController:(id)queue nowPlayingItemAtIndex:(NSUInteger)index {
+    %orig;
+    if (NSThread.isMainThread) {
+        diagWatch = self;
+        recordFade("Watch received index / ID", 0, index, diagAlias(diagRead(queue, @"nowPlayingVideoID")));
+    }
+}
+- (void)playbackControllerDidTransitionInternallyToNextPlayback {
+    %orig;
+    if (NSThread.isMainThread) diagWatch = self;
+    recordFade("Watch transition finished", 0, NAN, NAN);
+}
+%end
+
+%hook YTMPlaybackPublishControllerImpl
+- (void)setNowPlayingItemInfo:(id)info {
+    %orig;
+    if (NSThread.isMainThread) {
+        diagPublisher = self;
+        recordFade("Publisher ID", 0, diagAlias(diagRead(self, @"currentVideoID")), NAN);
+    }
+}
+%end
+
+%hook YTMNowPlayingView
+- (void)setVideoTitle:(id)title videoArtist:(id)artist {
+    %orig;
+    if (NSThread.isMainThread) {
+        diagView = self;
+        recordFade("Title assigned / label", 0, diagTitle(title), diagTitle(diagRead(self, @"titleLabel.text")));
+    }
+}
+%end
+
 // Give native navigation time to finish. Only publish a verified one-item
 // change. playItemAtIndex: would dispatch a new playback request as well.
 static void reconcileFadeDisplay(YTMUSequenceCheck *check, NSString *previousID) {
-    if (!previousID.length || !check.trackID.length || [previousID isEqual:check.trackID]) return;
+    if (!previousID.length || !check.trackID.length || [previousID isEqual:check.trackID]) {
+        recordFade("Display skip old / new", 0, diagAlias(previousID), diagAlias(check.trackID));
+        return;
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 750 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         id<YTMULocalQueue> local = localPlayer;
         id<YTMUSequenceOwner> owner = check.owner;
-        if (!local || !stillActive(local, check) || !owner || owner != sequenceOwner ||
-            [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
-            ![check.trackID isEqual:activatedID(check.video)] ||
-            ![owner respondsToSelector:@selector(queueController)]) return;
+        const char *skip = NULL;
+        if (!local) skip = "Display no local player";
+        else if (!stillActive(local, check)) skip = "Display activation stale";
+        else if (!owner) skip = "Display missing owner";
+        else if (owner != sequenceOwner) skip = "Display owner changed";
+        else if ([owner isMDXActive]) skip = "Display casting";
+        else if ([owner isLoopingOnSingleItemEnabled]) skip = "Display repeat one";
+        else if (![check.trackID isEqual:activatedID(check.video)]) skip = "Display video changed";
+        else if (![owner respondsToSelector:@selector(queueController)]) skip = "Display no queue getter";
+        if (skip) { recordFade(skip, 0, NAN, NAN); return; }
         id<YTMUDisplayQueue> queue = [owner queueController];
-        if (![queue isKindOfClass:NSClassFromString(@"YTQueueController")]) return;
+        if (![queue isKindOfClass:NSClassFromString(@"YTQueueController")]) {
+            recordFade("Display unsupported queue", 0, NAN, NAN);
+            return;
+        }
         NSString *shown = [queue nowPlayingVideoID];
         if ([check.trackID isEqual:shown]) {
             recordFade("Display current", 0, NAN, NAN);
@@ -386,6 +534,7 @@ static void reconcileFadeDisplay(YTMUSequenceCheck *check, NSString *previousID)
         }
         NSUInteger current = [queue nowPlayingIndex];
         NSUInteger next = [queue nextNavigableVideoIndex];
+        recordFade("Display current / next index", 0, current, next);
         if (next >= [queue queueCount] || next == current ||
             ![check.trackID isEqual:[[queue videoAtIndex:next] videoId]]) {
             recordFade("Display ID mismatch", 0, NAN, NAN);
@@ -425,18 +574,31 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
 }
 
 %hook YTLocalPlaybackController
+- (void)didTransitionToContentSequenceForVideoSequencer:(id)session {
+    %orig;
+    recordFade("Local transition finished", 0, NAN, NAN);
+}
 - (void)videoSequencer:(id)session didActivateVideo:(id)video {
     YTMUSequenceCheck *previous = objc_getAssociatedObject(self, &checkKey);
     NSString *previousID = previous.trackID;
     %orig;
     objc_setAssociatedObject(self, &checkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (NSThread.isMainThread) {
+        diagLocal = self;
+        watchHandoffs();
+        recordFade("Activation direct / nested", 0, diagAlias(diagRead(video, @"videoId")),
+                   diagAlias(diagRead(video, @"videoData.videoId")));
+    } else recordFade("Activation off main", 0, NAN, NAN);
     unsigned generation = atomic_load(&handoffs);
     uint64_t stamp = atomic_load(&handoffTime);
     BOOL afterFade = generation && stamp && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - stamp <= 3000000000ULL;
     if (!video || !NSThread.isMainThread ||
         ![session respondsToSelector:@selector(activeVideo)] ||
         ![session respondsToSelector:@selector(activeVideoController)] ||
-        ![session respondsToSelector:@selector(upcomingPlaybackTimeline)]) return;
+        ![session respondsToSelector:@selector(upcomingPlaybackTimeline)]) {
+        recordFade("Activation check unavailable", 0, NAN, NAN);
+        return;
+    }
     YTMUSequenceCheck *check = [YTMUSequenceCheck new];
     check.session = session;
     check.video = video;
@@ -449,7 +611,10 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
     __weak id<YTMULocalQueue> weakLocal = (id)self;
     dispatch_async(dispatch_get_main_queue(), ^{
         id<YTMULocalQueue> local = weakLocal;
-        if (!local || !stillActive(local, check)) return;
+        if (!local || !stillActive(local, check)) {
+            recordFade("Activation stale generation / current", 0, check.generation, atomic_load(&handoffs));
+            return;
+        }
         recentSequencer = check.session;
         id<YTMUSequenceOwner> owner = sequenceOwner;
         check.owner = owner;
@@ -590,9 +755,19 @@ void YTMURefreshQueueAfterFadeOff(void) {
 }
 %end
 
+NSString *YTMUCrossfadeReport(void) {
+    displaySample("Report snapshot");
+    return [NSString stringWithFormat:
+        @"Crossfade v20 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
+        @"Anonymous IDs within this report. Zero means unavailable for IDs and titles.\n"
+        @"Sample headers show handoff count / paired gains. Compare titles separately from track IDs.\n%@",
+        (int)YTMUCrossfadeEnabled(), (long)YTMUCrossfadeDuration(), atomic_load(&handoffs),
+        atomic_load(&pairedGains), fadeHistory(historySize)];
+}
+
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v19 | Left / fade in seconds\n"
+        @"Crossfade v20 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
@@ -614,7 +789,7 @@ NSString *YTMUCrossfadeStatus(void) {
         @"Eligible %u | Excluded %u\n"
         @"Drop requests %u | Rejections %u",
         atomic_load(&trials), atomic_load(&handoffs), atomic_load(&handoffFailures),
-        atomic_load(&pairedGains), fadeHistory(), atomic_load(&started), atomic_load(&armed), atomic_load(&lastMs) / 1000.0,
+        atomic_load(&pairedGains), fadeHistory(20), atomic_load(&started), atomic_load(&armed), atomic_load(&lastMs) / 1000.0,
         atomic_load(&late), atomic_load(&seekLate), atomic_load(&shortened),
         atomic_load(&mismatch), atomic_load(&notReady),
         atomic_load(&mixerCalls), atomic_load(&fadeInSamples), atomic_load(&fadeOutSamples),

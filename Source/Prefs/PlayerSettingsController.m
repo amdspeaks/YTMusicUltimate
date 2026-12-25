@@ -33,9 +33,9 @@
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
         return 7;
-    } if (section == 2) {
+    } if (section == 2 || section == 4) {
         return 3;
-    } if (section == 3 || section == 4) {
+    } if (section == 3) {
         return 2;
     } else {
         return 1;
@@ -52,6 +52,17 @@
     }
 
     return nil;
+}
+
+- (void)copyFadeReport:(UIButton *)sender {
+    [UIPasteboard.generalPasteboard setItems:@[@{@"public.utf8-plain-text":YTMUCrossfadeReport()}]
+        options:@{UIPasteboardOptionLocalOnly:@YES, UIPasteboardOptionExpirationDate:[NSDate dateWithTimeIntervalSinceNow:600]}];
+    [sender setTitle:@"Copied for 10 minutes" forState:UIControlStateNormal];
+    [sender sizeToFit];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [sender setTitle:@"Copy crossfade report" forState:UIControlStateNormal];
+        [sender sizeToFit];
+    });
 }
 
 - (void)crossfadeToggled:(UISwitch *)sender {
@@ -74,7 +85,13 @@
 - (UITableViewCell *)crossfadeCellForRow:(NSInteger)row {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    if (row == 0) {
+    if (row == 2) {
+        UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem];
+        [copy setTitle:@"Copy crossfade report" forState:UIControlStateNormal];
+        [copy addTarget:self action:@selector(copyFadeReport:) forControlEvents:UIControlEventTouchUpInside];
+        [copy sizeToFit];
+        cell.accessoryView = copy;
+    } else if (row == 0) {
         cell.textLabel.text = @"Crossfade";
         UISwitch *toggle = [[UISwitch alloc] init];
         toggle.enabled = YTMUCrossfadeAvailable();

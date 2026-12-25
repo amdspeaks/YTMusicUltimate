@@ -8,3 +8,5 @@ void YTMUSetCrossfadeDuration(NSInteger seconds);
 BOOL YTMUCrossfadeQueueEnabled(void);
 NSString *YTMUCrossfadeStatus(void);
 void YTMURefreshQueueAfterFadeOff(void);
+
+NSString *YTMUCrossfadeReport(void);
