@@ -1,4 +1,5 @@
 #import "PlayerSettingsController.h"
+#import "../YTMCrossfade.h"
 
 @implementation PlayerSettingsController
 
@@ -26,7 +27,7 @@
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -34,7 +35,7 @@
         return 7;
     } if (section == 2) {
         return 3;
-    } if (section == 3) {
+    } if (section == 3 || section == 4) {
         return 2;
     } else {
         return 1;
@@ -42,6 +43,10 @@
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 4) {
+        return YTMUCrossfadeAvailable() ? @"Overlap consecutive songs by 1 to 12 seconds." :
+            @"Crossfade is unavailable in this version of YouTube Music.";
+    }
     if (section == 3) {
         return LOC(@"SEEK_TIME_FOOTER");
     }
@@ -49,7 +54,51 @@
     return nil;
 }
 
+- (void)crossfadeToggled:(UISwitch *)sender {
+    YTMUSetCrossfadeEnabled(sender.isOn);
+    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:1 inSection:4]]
+                         withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)crossfadeChanged:(UISlider *)sender {
+    NSInteger seconds = lroundf(sender.value);
+    sender.value = seconds;
+    if (seconds != YTMUCrossfadeDuration()) YTMUSetCrossfadeDuration(seconds);
+    NSString *value = [NSString stringWithFormat:@"%ld s", (long)seconds];
+    sender.accessibilityValue = value;
+    UITableViewCell *row = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:4]];
+    row.textLabel.text = value;
+    [row setNeedsLayout];
+}
+
+- (UITableViewCell *)crossfadeCellForRow:(NSInteger)row {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    if (row == 0) {
+        cell.textLabel.text = @"Crossfade";
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.enabled = YTMUCrossfadeAvailable();
+        toggle.on = toggle.enabled && YTMUCrossfadeEnabled();
+        [toggle addTarget:self action:@selector(crossfadeToggled:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    } else {
+        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 180, 40)];
+        slider.minimumValue = 1;
+        slider.maximumValue = 12;
+        slider.value = YTMUCrossfadeDuration();
+        slider.enabled = YTMUCrossfadeAvailable() && YTMUCrossfadeEnabled();
+        slider.accessibilityLabel = @"Crossfade duration";
+        cell.textLabel.text = [NSString stringWithFormat:@"%.0f s", slider.value];
+        cell.textLabel.enabled = slider.enabled;
+        slider.accessibilityValue = cell.textLabel.text;
+        [slider addTarget:self action:@selector(crossfadeChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = slider;
+    }
+    return cell;
+}
+
 -(UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 4) return [self crossfadeCellForRow:indexPath.row];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cell"];
 
     if (cell == nil) {

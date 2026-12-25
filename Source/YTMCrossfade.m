@@ -1,8 +1,9 @@
-#import <Foundation/Foundation.h>
+#import "YTMCrossfade.h"
 #import <objc/runtime.h>
 
 // Native crossfade preferences checked against YouTube Music 9.31.4 and 9.51.1.
 @protocol MusicPreferences
+- (BOOL)isCrossfadeEnabled;
 - (BOOL)boolForKey:(NSString *)key;
 - (void)setBool:(BOOL)value forKey:(NSString *)key;
 - (long long)crossfadeDuration;
@@ -11,24 +12,84 @@
 @end
 
 static BOOL (*originalEnabled)(id, SEL);
+static long long (*originalDuration)(id, SEL);
 static NSString *const initializedKey = @"LocalCrossfade.Initialized.v1";
+static NSString *const pendingEnabled = @"YTMU.Crossfade.PendingEnabled";
+static NSString *const pendingDuration = @"YTMU.Crossfade.PendingDuration";
+static NSString *const lastEnabled = @"YTMU.Crossfade.LastEnabled";
+static NSString *const lastDuration = @"YTMU.Crossfade.LastDuration";
+static __weak id<MusicPreferences> currentPrefs;
+static BOOL available;
+
+BOOL YTMUCrossfadeAvailable(void) { return available; }
 
 static BOOL crossfadeAvailable(id self, SEL cmd) {
     return YES;
 }
 
+static NSInteger bounded(NSInteger seconds) {
+    return seconds <= 0 ? 5 : MIN(seconds, 12);
+}
+
+// The native preferences object belongs to the player. Queue edits made
+// before its first read, then let both settings screens use native storage.
+static void prepare(id<MusicPreferences> prefs) {
+    currentPrefs = prefs;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSNumber *seconds = [defaults objectForKey:pendingDuration];
+    NSNumber *enabled = [defaults objectForKey:pendingEnabled];
+    BOOL first = ![prefs boolForKey:initializedKey];
+    if (!first && !seconds && !enabled) return;
+    if (seconds) [defaults removeObjectForKey:pendingDuration];
+    if (enabled) [defaults removeObjectForKey:pendingEnabled];
+    if (first) [prefs setBool:YES forKey:initializedKey];
+    if (seconds || (first && originalDuration(prefs, @selector(crossfadeDuration)) <= 0))
+        [prefs setCrossfadeDuration:bounded(seconds.integerValue)];
+    if (enabled || first) [prefs setCrossfadeEnabled:enabled ? enabled.boolValue : YES];
+}
+
 static BOOL readEnabled(id<MusicPreferences> prefs, SEL cmd) {
-    @synchronized (prefs) {
-        if (![prefs boolForKey:initializedKey]) {
-            // Mark first so a synchronous callback cannot initialize twice.
-            [prefs setBool:YES forKey:initializedKey];
-            if ([prefs crossfadeDuration] <= 0) {
-                [prefs setCrossfadeDuration:5];
-            }
-            [prefs setCrossfadeEnabled:YES];
-        }
-    }
-    return originalEnabled(prefs, cmd);
+    @synchronized (prefs) { prepare(prefs); }
+    BOOL value = originalEnabled(prefs, cmd);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![[defaults objectForKey:lastEnabled] isEqual:@(value)]) [defaults setBool:value forKey:lastEnabled];
+    return value;
+}
+
+static long long readDuration(id<MusicPreferences> prefs, SEL cmd) {
+    @synchronized (prefs) { prepare(prefs); }
+    long long value = originalDuration(prefs, cmd);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults integerForKey:lastDuration] != value) [defaults setInteger:value forKey:lastDuration];
+    return value;
+}
+
+BOOL YTMUCrossfadeEnabled(void) {
+    id<MusicPreferences> prefs = currentPrefs;
+    if (prefs) return [prefs isCrossfadeEnabled];
+    NSNumber *value = [NSUserDefaults.standardUserDefaults objectForKey:pendingEnabled];
+    if (!value) value = [NSUserDefaults.standardUserDefaults objectForKey:lastEnabled];
+    return value ? value.boolValue : YES;
+}
+
+NSInteger YTMUCrossfadeDuration(void) {
+    id<MusicPreferences> prefs = currentPrefs;
+    if (prefs) return bounded([prefs crossfadeDuration]);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSNumber *value = [defaults objectForKey:pendingDuration] ?: [defaults objectForKey:lastDuration];
+    return bounded(value.integerValue);
+}
+
+void YTMUSetCrossfadeEnabled(BOOL enabled) {
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:pendingEnabled];
+    id<MusicPreferences> prefs = currentPrefs;
+    if (prefs) (void)[prefs isCrossfadeEnabled];
+}
+
+void YTMUSetCrossfadeDuration(NSInteger seconds) {
+    [NSUserDefaults.standardUserDefaults setInteger:bounded(seconds) forKey:pendingDuration];
+    id<MusicPreferences> prefs = currentPrefs;
+    if (prefs) (void)[prefs crossfadeDuration];
 }
 
 static Method boolGetter(Class cls, SEL sel) {
@@ -46,6 +107,10 @@ static void enableNativeCrossfade(void) {
     Method appFlag = boolGetter(config, sel_registerName("musicPlaybackClientConfigIosEnableCrossfade"));
     Method playerFlag = boolGetter(config, sel_registerName("iosPlayerClientSharedConfigEnableCrossfade"));
     Method enabled = boolGetter(prefs, sel_registerName("isCrossfadeEnabled"));
+    Method duration = class_getInstanceMethod(prefs, @selector(crossfadeDuration));
+    char type[8] = {0};
+    if (duration) method_getReturnType(duration, type, sizeof(type));
+    if (type[0] != @encode(long long)[0] || method_getNumberOfArguments(duration) != 2) return;
     if (!appFlag || !playerFlag || !enabled ||
         !class_getInstanceMethod(prefs, @selector(boolForKey:)) ||
         !class_getInstanceMethod(prefs, @selector(setBool:forKey:)) ||
@@ -54,7 +119,10 @@ static void enableNativeCrossfade(void) {
         !class_getInstanceMethod(prefs, @selector(setCrossfadeEnabled:))) return;
 
     originalEnabled = (BOOL (*)(id, SEL))method_getImplementation(enabled);
+    originalDuration = (long long (*)(id, SEL))method_getImplementation(duration);
+    method_setImplementation(duration, (IMP)readDuration);
     method_setImplementation(enabled, (IMP)readEnabled);
     method_setImplementation(appFlag, (IMP)crossfadeAvailable);
     method_setImplementation(playerFlag, (IMP)crossfadeAvailable);
+    available = YES;
 }

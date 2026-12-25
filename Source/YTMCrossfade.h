@@ -1,0 +1,7 @@
+#import <Foundation/Foundation.h>
+
+BOOL YTMUCrossfadeAvailable(void);
+BOOL YTMUCrossfadeEnabled(void);
+NSInteger YTMUCrossfadeDuration(void);
+void YTMUSetCrossfadeEnabled(BOOL enabled);
+void YTMUSetCrossfadeDuration(NSInteger seconds);
