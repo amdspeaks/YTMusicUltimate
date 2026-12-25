@@ -295,7 +295,22 @@ static double secondsLeft(id<YTMUScrubSession> controller, id<YTMUScrubSession> 
 
 static __weak id<YTMUScrubSession> recentSequencer;
 
+@protocol YTMUVideoIdentity <NSObject>
+- (id<YTMUVideoIdentity>)videoData;
+- (NSString *)videoId;
+@end
+
+@protocol YTMUDisplayQueue <NSObject>
+- (NSString *)nowPlayingVideoID;
+- (NSUInteger)nowPlayingIndex;
+- (NSUInteger)nextNavigableVideoIndex;
+- (NSUInteger)queueCount;
+- (id<YTMUVideoIdentity>)videoAtIndex:(NSUInteger)index;
+- (void)setNowPlayingIndex:(NSUInteger)index;
+@end
+
 @protocol YTMUSequenceOwner <NSObject>
+- (id<YTMUDisplayQueue>)queueController;
 - (BOOL)isMDXActive;
 - (BOOL)isLoopingOnSingleItemEnabled;
 - (void)scheduleSetSequenceForQueueModification;
@@ -316,6 +331,7 @@ static __weak id<YTMUScrubSession> recentSequencer;
 @interface YTMUSequenceCheck : NSObject
 @property(nonatomic, weak) id<YTMULocalQueue> session;
 @property(nonatomic, weak) id video;
+@property(nonatomic, copy) NSString *trackID;
 @property(nonatomic, weak) id<YTMUSequenceOwner> owner;
 @property(nonatomic) unsigned generation;
 @property(nonatomic) BOOL requested;
@@ -337,6 +353,48 @@ static BOOL stillActive(id<YTMULocalQueue> local, YTMUSequenceCheck *check) {
         objc_getAssociatedObject(local, &checkKey) == check &&
         [session activeVideo] == video && [local activeVideo] == video &&
         [local contentVideo] == video && ![local isMDXActive];
+}
+
+static NSString *activatedID(id<YTMUVideoIdentity> video) {
+    if (![video respondsToSelector:@selector(videoData)]) return nil;
+    id<YTMUVideoIdentity> data = [video videoData];
+    NSString *identifier = [data respondsToSelector:@selector(videoId)] ? [data videoId] : nil;
+    return [identifier isKindOfClass:NSString.class] ? identifier : nil;
+}
+
+// Give native navigation time to finish. Only publish a verified one-item
+// change. playItemAtIndex: would dispatch a new playback request as well.
+static void reconcileFadeDisplay(YTMUSequenceCheck *check, NSString *previousID) {
+    if (!previousID.length || !check.trackID.length || [previousID isEqual:check.trackID]) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 750 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        id<YTMULocalQueue> local = localPlayer;
+        id<YTMUSequenceOwner> owner = check.owner;
+        if (!local || !stillActive(local, check) || !owner || owner != sequenceOwner ||
+            [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
+            ![check.trackID isEqual:activatedID(check.video)] ||
+            ![owner respondsToSelector:@selector(queueController)]) return;
+        id<YTMUDisplayQueue> queue = [owner queueController];
+        if (![queue isKindOfClass:NSClassFromString(@"YTQueueController")]) return;
+        NSString *shown = [queue nowPlayingVideoID];
+        if ([check.trackID isEqual:shown]) {
+            recordFade("Display current", 0, NAN, NAN);
+            return;
+        }
+        if (![previousID isEqual:shown]) {
+            recordFade("Display queue changed", 0, NAN, NAN);
+            return;
+        }
+        NSUInteger current = [queue nowPlayingIndex];
+        NSUInteger next = [queue nextNavigableVideoIndex];
+        if (next >= [queue queueCount] || next == current ||
+            ![check.trackID isEqual:[[queue videoAtIndex:next] videoId]]) {
+            recordFade("Display ID mismatch", 0, NAN, NAN);
+            return;
+        }
+        [queue setNowPlayingIndex:next];
+        recordFade([check.trackID isEqual:[queue nowPlayingVideoID]] ?
+                   "Display synced" : "Display still stale", 0, NAN, NAN);
+    });
 }
 
 // A prefetch evaluation alone can wait for the ordinary three-second
@@ -368,6 +426,8 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
 
 %hook YTLocalPlaybackController
 - (void)videoSequencer:(id)session didActivateVideo:(id)video {
+    YTMUSequenceCheck *previous = objc_getAssociatedObject(self, &checkKey);
+    NSString *previousID = previous.trackID;
     %orig;
     objc_setAssociatedObject(self, &checkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     unsigned generation = atomic_load(&handoffs);
@@ -380,6 +440,7 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
     YTMUSequenceCheck *check = [YTMUSequenceCheck new];
     check.session = session;
     check.video = video;
+    check.trackID = activatedID(video);
     check.generation = generation;
     check.afterFade = afterFade;
     localPlayer = (id)self;
@@ -392,6 +453,7 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
         recentSequencer = check.session;
         id<YTMUSequenceOwner> owner = sequenceOwner;
         check.owner = owner;
+        if (afterFade) reconcileFadeDisplay(check, previousID);
         if (!afterFade || !owner || [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
             [check.session upcomingPlaybackTimeline]) return;
         recordFade([owner upcomingVideoID] ? "Refresh next item" : "Rebuild sequence", 0, NAN, NAN);
@@ -530,7 +592,7 @@ void YTMURefreshQueueAfterFadeOff(void) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v18 | Left / fade in seconds\n"
+        @"Crossfade v19 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
