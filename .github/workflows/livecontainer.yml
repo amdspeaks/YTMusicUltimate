@@ -52,8 +52,8 @@ jobs:
       - name: Package app-specific tweak
         working-directory: main
         run: |
-          make clean package DEBUG=0 FINALPACKAGE=1 LIVECONTAINER=1
-          lib=.theos/_/Library/MobileSubstrate/DynamicLibraries/YTMusicUltimate.dylib
+          make clean all DEBUG=0 FINALPACKAGE=1 LIVECONTAINER=1
+          lib=.theos/obj/YTMusicUltimate.dylib
           file "$lib" | grep -i arm64
           mkdir YTMUltimate
           cp "$lib" YTMUltimate/
