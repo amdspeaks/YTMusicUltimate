@@ -336,6 +336,7 @@ static __weak id<YTMUScrubSession> recentSequencer;
 @property(nonatomic) unsigned generation;
 @property(nonatomic) BOOL requested;
 @property(nonatomic) BOOL afterFade;
+@property(nonatomic) BOOL offRefresh;
 @property(nonatomic) uint64_t lastRequest;
 @property(nonatomic) double retryLeft;
 @end
@@ -441,15 +442,18 @@ static void displaySample(const char *event) {
     transitionType:(long long)type;
 @end
 
-static atomic_uint finishedGeneration, seekSerial, handoffSeek;
-static void recoverClipSwitch(unsigned generation, unsigned seek) {
+static atomic_uint finishedGeneration, seekSerial, handoffSeek, activationSerial, finishSerial;
+static void recoverClipSwitch(unsigned generation, unsigned seek, id promotedPlayer) {
     id<YTMULocalQueue> local = localPlayer;
     YTMUSequenceCheck *check = local ? objc_getAssociatedObject(local, &checkKey) : nil;
     id<YTMULocalQueue> session = check.session;
-    if (!check || !generation || check.generation + 1 != generation ||
-        atomic_load(&handoffs) != generation || !YTMUCrossfadeQueueEnabled()) return;
-    if (atomic_load(&finishedGeneration) == generation || seek != atomic_load(&seekSerial) ||
-        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - atomic_load(&handoffTime) > 3000000000ULL) {
+    // A completed mixer swap still needs its callbacks if the user
+    // turns off crossfade during the overlap.
+    BOOL overlap = promotedPlayer == nil;
+    if (!check || atomic_load(&handoffs) != generation || seek != atomic_load(&seekSerial)) return;
+    if (overlap && (!generation || check.generation + 1 != generation)) return;
+    if (overlap && (atomic_load(&finishedGeneration) == generation ||
+        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - atomic_load(&handoffTime) > 3000000000ULL)) {
         recordFade("Recovery expired or sequence finished", 0, NAN, NAN);
         return;
     }
@@ -463,6 +467,7 @@ static void recoverClipSwitch(unsigned generation, unsigned seek) {
     }
     id<YTMUClipSwitch> manager = diagRead(session, @"playbackTimelineManager");
     id player = diagRead(manager, @"queuePlayer");
+    if (!overlap && player != promotedPlayer) return;
     id<YTMUClipSwitch> queue = diagRead(manager, @"clipQueue");
     id timeline = [session upcomingPlaybackTimeline];
     id current = [session activeVideoController];
@@ -502,14 +507,60 @@ static void recoverClipSwitch(unsigned generation, unsigned seek) {
         recordFade("Recovery clip matches old / playing", 0, sources, targets);
         return;
     }
-    if (atomic_load(&handoffs) != generation || atomic_load(&finishedGeneration) == generation ||
+    if (atomic_load(&handoffs) != generation || (overlap && atomic_load(&finishedGeneration) == generation) ||
         [session upcomingPlaybackTimeline] != timeline || diagRead(player, @"currentPlayerItem") != playing) return;
-    // 9.51.1 uses transition type 2 for overlapping playback. These are
-    // timeline notifications only. Never seek, start playback or tap Next.
+    // 9.51.1 uses type 1 for normal promotion and 2 for an overlap.
+    long long type = overlap ? 2 : 1;
     recordFade("Recover missing clip switch", 0, diagAlias(check.trackID), diagAlias(target));
-    [manager queuePlayer:player currentClipWillChangeFromClip:from toClip:to isPausedTransition:NO transitionType:2];
-    [manager queuePlayer:player currentClipDidChangeFromClip:from toClip:to transitionType:2];
+    [manager queuePlayer:player currentClipWillChangeFromClip:from toClip:to isPausedTransition:NO transitionType:type];
+    [manager queuePlayer:player currentClipDidChangeFromClip:from toClip:to transitionType:type];
     recordFade("Recovered player / expected", 0, diagAlias(diagRead(local, @"currentVideoID")), diagAlias(target));
+}
+
+@protocol YTMUFinishObserver <NSObject>
+- (void)didFinishPlaybackForPlaybackTimelineManager:(id)manager;
+@end
+
+// Called from the engine's finished-player callback, never from a timer
+// estimating the end of a song. Allow normal delegate delivery first.
+static void observeNormalEnd(id mixer, id finished, BOOL promoted) {
+    unsigned activation = atomic_load(&activationSerial), ends = atomic_load(&finishSerial);
+    unsigned seek = atomic_load(&seekSerial), generation = atomic_load(&handoffs);
+    __weak id weakMixer = mixer, weakFinished = finished;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 750 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        id player = weakMixer;
+        if (!player || YTMUCrossfadeQueueEnabled() || activation != atomic_load(&activationSerial) ||
+            ends != atomic_load(&finishSerial) || seek != atomic_load(&seekSerial) ||
+            generation != atomic_load(&handoffs)) return;
+        id<YTMULocalQueue> local = localPlayer;
+        YTMUSequenceCheck *check = local ? objc_getAssociatedObject(local, &checkKey) : nil;
+        if (!check || !stillActive(local, check)) return;
+        id session = check.session;
+        id manager = diagRead(session, @"playbackTimelineManager");
+        if (diagRead(manager, @"queuePlayer") != player) return;
+        if (promoted) {
+            recordFade("Off, verify promoted clip", 0, NAN, NAN);
+            recoverClipSwitch(generation, seek, player);
+            return;
+        }
+        id previous = weakFinished;
+        id<YTMUSequenceOwner> owner = check.owner;
+        NSString *upcoming = [owner upcomingVideoID];
+        NSString *playing = diagRead(player, @"currentPlayerItem.video.ID");
+        NSInteger state = [diagRead(player, @"state") integerValue];
+        recordFade("Off, finished state / timeline", 0, state, [check.session upcomingPlaybackTimeline] != nil);
+        recordFade("Off, mixer / queued", 0, diagAlias(playing), diagAlias(upcoming));
+        // State 7 is the finished state in the 9.51.1 mixer.
+        if (state != 7 || !previous || diagRead(player, @"activePlayerContext.player") != previous ||
+            !owner || owner != sequenceOwner || [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
+            !check.trackID.length || ![check.trackID isEqual:playing] ||
+            ![check.trackID isEqual:diagRead(owner, @"queueController.nowPlayingVideoID")] ||
+            ![upcoming isKindOfClass:NSString.class] || !upcoming.length || [upcoming isEqual:playing] ||
+            [diagRead(local, @"isPlayingAd") boolValue] ||
+            ![session respondsToSelector:@selector(didFinishPlaybackForPlaybackTimelineManager:)]) return;
+        recordFade("Off, restore finish notification", 0, NAN, NAN);
+        [(id<YTMUFinishObserver>)session didFinishPlaybackForPlaybackTimelineManager:manager];
+    });
 }
 
 // Observe the atomic mixer counter even if no corresponding UI callback
@@ -525,7 +576,7 @@ static void watchHandoffs(void) {
         displaySample("Mixer observed");
         unsigned seek = atomic_load(&handoffSeek);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            recoverClipSwitch(current, seek);
+            recoverClipSwitch(current, seek, nil);
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if (atomic_load(&handoffs) == current) displaySample("After display check");
@@ -638,7 +689,8 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
                                double left, BOOL seek) {
     if (!local || !check || !stillActive(local, check) ||
         !isfinite(left) || left <= 0 || left > 22) return;
-    if ((seek || !check.afterFade) && !YTMUCrossfadeQueueEnabled()) return;
+    BOOL enabled = YTMUCrossfadeQueueEnabled();
+    if (!enabled && (seek || !(check.afterFade || check.offRefresh))) return;
     id<YTMUSequenceOwner> owner = check.owner;
     if (owner && (owner != sequenceOwner || [owner isMDXActive] ||
                   [owner isLoopingOnSingleItemEnabled])) return;
@@ -652,8 +704,11 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
     check.requested = YES;
     // The initial check can be outside the app's loading window. Allow
     // one more check inside it, with four seconds to prepare the audio.
-    double retry = YTMUCrossfadeQueueEnabled() ? YTMUCrossfadeDuration() + 4 : 0;
+    // An ordinary request made above the native three-second limit
+    // can be deferred indefinitely after a fade. Retry inside the limit.
+    double retry = enabled ? YTMUCrossfadeDuration() + 4 : 2.8;
     check.retryLeft = !seek && left > retry + 1 ? retry : 0;
+    if (!enabled && left > retry && left <= retry + 1) check.retryLeft = left - 1.2;
     recordFade(seek ? "Seek request, left" : "Request next, left", 0, left, NAN);
     [local videoSequencerDidRequestPrefetch:check.session];
 }
@@ -664,6 +719,7 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
     recordFade("Local transition finished", 0, NAN, NAN);
 }
 - (void)videoSequencer:(id)session didActivateVideo:(id)video {
+    atomic_fetch_add(&activationSerial, 1);
     YTMUSequenceCheck *previous = objc_getAssociatedObject(self, &checkKey);
     NSString *previousID = previous.trackID;
     %orig;
@@ -721,14 +777,17 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
         check.requested = NO;
         check.retryLeft = 0;
     }
-    if (check.requested && check.retryLeft > 0 && left <= check.retryLeft && left >= 4) {
+    if (!isfinite(left) || left > 22 || left <= 0) return;
+    if (check.requested && (check.retryLeft <= 0 || left > check.retryLeft)) return;
+    BOOL off = !YTMUCrossfadeQueueEnabled();
+    if (check.requested && check.retryLeft > 0 && left <= check.retryLeft && left >= (off ? 0.5 : 4)) {
+        if (off) recordFade("Off, retry prefetch", 0, left, NAN);
         check.retryLeft = 0;
         check.requested = NO;
     }
     if (check.requested) return;
-    if (!isfinite(left) || left > 22 || left <= 0) return;
     id<YTMULocalQueue> local = (id)self;
-    if (!stillActive(local, check) || (!check.afterFade && !YTMUCrossfadeQueueEnabled())) return;
+    if (!stillActive(local, check) || (!check.afterFade && !check.offRefresh && off)) return;
     check.requested = YES;
     __weak id<YTMULocalQueue> weakLocal = local;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -737,6 +796,7 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
 }
 
 - (void)didFinishContentSequenceForVideoSequencer:(id)session {
+    atomic_fetch_add(&finishSerial, 1);
     atomic_store(&finishedGeneration, atomic_load(&handoffs));
     recordFade("Sequence finished", 0, NAN, NAN);
     %orig;
@@ -755,6 +815,14 @@ void YTMURefreshQueueAfterFadeOff(void) {
         if (!current || session != recentSequencer || YTMUCrossfadeQueueEnabled() ||
             current != [session activeVideoController]) return;
         objc_setAssociatedObject(current, &scrubKey, nil, OBJC_ASSOCIATION_RETAIN);
+        id<YTMULocalQueue> local = localPlayer;
+        YTMUSequenceCheck *check = local ? objc_getAssociatedObject(local, &checkKey) : nil;
+        if (check && check.session == session && stillActive(local, check)) {
+            check.offRefresh = YES;
+            check.requested = NO;
+            check.retryLeft = 0;
+            check.lastRequest = 0;
+        }
         recordFade("Off, refresh queue", 0, NAN, NAN);
         [session restartPrefetchEvaluation];
     });
@@ -853,7 +921,7 @@ void YTMURefreshQueueAfterFadeOff(void) {
 NSString *YTMUCrossfadeReport(void) {
     displaySample("Report snapshot");
     return [NSString stringWithFormat:
-        @"Crossfade v21 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
+        @"Crossfade v22 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
         @"Anonymous IDs within this report. Zero means unavailable for IDs and titles.\n"
         @"Sample headers show handoff count / paired gains. Compare titles separately from track IDs.\n%@",
         (int)YTMUCrossfadeEnabled(), (long)YTMUCrossfadeDuration(), atomic_load(&handoffs),
@@ -862,7 +930,7 @@ NSString *YTMUCrossfadeReport(void) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v21 | Left / fade in seconds\n"
+        @"Crossfade v22 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
@@ -1089,6 +1157,7 @@ static BOOL tryDualPlayback(id current, id next) {
 }
 - (BOOL)promoteNextPlayerOnFinishedPlayer:(id)player {
     BOOL promoted = %orig;
+    if (player && !YTMUCrossfadeQueueEnabled()) observeNormalEnd(self, player, promoted);
     recordFade(promoted ? "Next promoted" : "No player promoted", 0, NAN, NAN);
     return promoted;
 }
