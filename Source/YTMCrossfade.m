@@ -139,6 +139,8 @@ static void enableNativeCrossfade(void) {
     // Some callers use the facade instead of the grouped configuration.
     Class config = objc_getClass("YTColdConfig");
     const char *selectors[] = {"musicPlaybackClientConfigIosEnableCrossfade",
+                               "iosPlayerClientSharedConfigEnableVolumeFading",
+                               "iosClientGlobalConfigEnableVolumeFading",
                                "iosPlayerClientSharedConfigEnableCrossfade",
                                "iosClientGlobalConfigEnableCrossfade"};
     for (size_t i = 0; i < sizeof(selectors) / sizeof(*selectors); i++) {

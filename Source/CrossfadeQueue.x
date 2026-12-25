@@ -1,5 +1,26 @@
 #import "YTMCrossfade.h"
 #include <stdatomic.h>
+#include <math.h>
+
+// Limit the curve to audio effects evaluated by the multi-player mixer.
+// Its render callbacks must not touch preferences or schedule UI work.
+static _Thread_local unsigned mixDepth;
+static atomic_uint mixerCalls, fadeInSamples, fadeOutSamples;
+
+@protocol YTMUMixEffect <NSObject>
+- (NSUInteger)component;
+@end
+
+%hook MLTransitionEffect
+- (float)calculateFadeVolumeWithStart:(double)start end:(double)end currentTime:(double)time isFadeIn:(BOOL)incoming {
+    if (!mixDepth || !isfinite(start) || !isfinite(end) || !isfinite(time) ||
+        end <= start || time < start || time > end ||
+        [(id<YTMUMixEffect>)self component] != 1) return %orig;
+    double progress = (time - start) / (end - start);
+    atomic_fetch_add_explicit(incoming ? &fadeInSamples : &fadeOutSamples, 1, memory_order_relaxed);
+    return (float)sin((incoming ? progress : 1.0 - progress) * M_PI_2);
+}
+%end
 
 // Session totals only. Never store media identifiers, URLs or player objects.
 static atomic_uint planned, missing, eligible, excluded;
@@ -68,7 +89,9 @@ static id nextResponse(id items) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v8 | Calls this session\n"
+        @"Crossfade v9 | Calls this session\n"
+        @"Mixer %u | Fade in %u | Out %u\n"
+        @"Attempts %u | Starts %u\n"
         @"Full path native %u | Enabled by tweak %u\n"
         @"Handed off with fade %u | Without %u\n"
         @"Item supports fade %u | Other %u | Nil %u\n"
@@ -80,8 +103,9 @@ NSString *YTMUCrossfadeStatus(void) {
         @"Engine fades %u | Nil %u\n"
         @"Commits %u | Extra buffers %u\n"
         @"Eligible %u | Excluded %u\n"
-        @"Attempts %u | Starts %u\n"
         @"Drop requests %u | Rejections %u",
+        atomic_load(&mixerCalls), atomic_load(&fadeInSamples), atomic_load(&fadeOutSamples),
+        atomic_load(&attempts), atomic_load(&started),
         atomic_load(&migrationOn), atomic_load(&migrationOff),
         atomic_load(&attached), atomic_load(&unplanned),
         atomic_load(&capable), atomic_load(&otherPlayer), atomic_load(&noItem),
@@ -92,7 +116,6 @@ NSString *YTMUCrossfadeStatus(void) {
         atomic_load(&engine), atomic_load(&cleared),
         atomic_load(&commits), atomic_load(&extended),
         atomic_load(&eligible), atomic_load(&excluded),
-        atomic_load(&attempts), atomic_load(&started),
         atomic_load(&requested), atomic_load(&rejected)];
 }
 
@@ -113,12 +136,18 @@ NSString *YTMUCrossfadeStatus(void) {
 
 // Let the native transition supply its own buffer lead.
 %hook YTColdConfigIosPlayerClientSharedConfigImpl
+- (BOOL)enableVolumeFading {
+    return YTMUCrossfadeAvailable() ? YES : %orig;
+}
 - (BOOL)enableGaplessContentToContentWithoutPrerollAds {
     return YTMUCrossfadeQueueEnabled() ? YES : %orig;
 }
 %end
 
 %hook YTColdConfigIosClientGlobalConfigImpl
+- (BOOL)enableVolumeFading {
+    return YTMUCrossfadeAvailable() ? YES : %orig;
+}
 - (BOOL)enablePlayerPlaybackMigration {
     BOOL original = %orig;
     if (!YTMUCrossfadeAvailable()) return original;
@@ -183,6 +212,15 @@ NSString *YTMUCrossfadeStatus(void) {
 %end
 
 %hook MLHAMMultiPlayer
+- (id)volumeMultiplierWithContext:(id)context {
+    atomic_fetch_add_explicit(&mixerCalls, 1, memory_order_relaxed);
+    mixDepth++;
+    @try {
+        return %orig;
+    } @finally {
+        mixDepth--;
+    }
+}
 - (void)commitTransitionEffectsWithSeekTarget:(id)target logWindowSuppression:(BOOL)log {
     atomic_fetch_add(&commits, 1);
     %orig;
