@@ -1,0 +1,76 @@
+name: Build LiveContainer tweak
+on:
+  workflow_dispatch:
+  push:
+    branches: [personal]
+    paths:
+      - .github/workflows/livecontainer.yml
+      - Makefile
+      - Source/**
+      - layout/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: main
+          persist-credentials: false
+
+      - name: Install Dependencies
+        run: brew install make ldid
+
+      - name: Set PATH environment variables
+        run: |
+          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+          echo "THEOS=${{ github.workspace }}/theos" >> $GITHUB_ENV
+
+      - name: Cache Theos
+        id: theos
+        uses: actions/cache@v5.0.3
+        env:
+          cache-name: theos_cache_344ee59
+        with:
+          path: theos/
+          key: ${{ env.cache-name }}
+          restore-keys: ${{ env.cache-name }}
+
+      - name: Setup Theos
+        if: steps.theos.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6.0.2
+        with:
+          repository: theos/theos
+          ref: 344ee5925df036dbd1312b783ad5a00d153c2445
+          path: theos
+          submodules: recursive
+
+      - name: Download iOS SDK
+        if: steps.theos.outputs.cache-hit != 'true'
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/theos/sdks.git
+          cd sdks
+          git sparse-checkout set --no-cone iPhoneOS16.5.sdk
+          git checkout
+          mv *.sdk $THEOS/sdks
+
+      - name: Package app-specific tweak
+        working-directory: main
+        run: |
+          make clean package DEBUG=0 FINALPACKAGE=1 LIVECONTAINER=1
+          lib=.theos/_/Library/MobileSubstrate/DynamicLibraries/YTMusicUltimate.dylib
+          lipo "$lib" -verify_arch arm64
+          mkdir YTMUltimate
+          cp "$lib" YTMUltimate/
+          cp -R "layout/Library/Application Support/YTMusicUltimate.bundle" YTMUltimate/
+          python3 tests/check_livecontainer.py YTMUltimate
+          zip -qr YTMUltimate.zip YTMUltimate
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveContainer-YTMUltimate
+          path: main/YTMUltimate.zip
+          if-no-files-found: error

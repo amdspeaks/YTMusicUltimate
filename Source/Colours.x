@@ -9,22 +9,12 @@ static BOOL isOLEDTheme(void) {
     return YTMU(@"YTMUltimateIsEnabled") && YTMU(@"oledTheme");
 }
 
-static BOOL isOLEDKeyboard() {
-    return YTMU(@"YTMUltimateIsEnabled") && YTMU(@"oledKeyboard");
-}
-
 static BOOL isLowContrast() {
     return YTMU(@"YTMUltimateIsEnabled") && YTMU(@"lowContrast");
 }
 
 @interface YTMPlayerPageColorScheme : NSObject
 - (void)setPlayButtonColor:(UIColor *)color;
-@end
-
-@interface UIKeyboardDockView : UIView
-@end
-
-@interface UIKeyboardLayoutStar : UIView
 @end
 
 @interface YTPivotBarView : UIView
@@ -34,12 +24,6 @@ static BOOL isLowContrast() {
 @end
 
 @interface MDCSnackbarMessageView : UIView
-@end
-
-@interface UIPredictionViewController : UIViewController
-@end
-
-@interface UICandidateViewController : UIViewController
 @end
 
 #pragma mark - OLED Dark mode
@@ -164,39 +148,6 @@ static BOOL isLowContrast() {
 //     return isOLEDTheme() ? nil : %orig;
 // }
 // %end
-
-#pragma mark - OLED Dark Keyboard
-%hook UIPredictionViewController // support prediction bar - @ichitaso: http://gist.github.com/ichitaso/935100fd53a26f18a9060f7195a1be0e
-- (void)loadView {
-    %orig;
-    if (isOLEDKeyboard()) [self.view setBackgroundColor:[UIColor blackColor]];
-}
-%end
-
-%hook UICandidateViewController // support prediction bar - @ichitaso:http://gist.github.com/ichitaso/935100fd53a26f18a9060f7195a1be0e
-- (void)loadView {
-    %orig;
-    if (isOLEDKeyboard()) [self.view setBackgroundColor:[UIColor blackColor]];
-}
-%end
-
-%hook UIKBRenderConfig // Prediction text color
-- (void)setLightKeyboard:(BOOL)arg1 { isOLEDKeyboard() ? %orig(NO) : %orig; }
-%end
-
-%hook UIKeyboardDockView
-- (void)didMoveToWindow {
-    if (isOLEDKeyboard()) self.backgroundColor = [UIColor blackColor];
-    %orig;
-}
-%end
-
-%hook UIKeyboardLayoutStar 
-- (void)didMoveToWindow {
-    if (isOLEDKeyboard()) self.backgroundColor = [UIColor blackColor];
-    %orig;
-}
-%end
 
 #pragma mark - Low contrast mode
 %hook YTCommonColorPalette

@@ -60,7 +60,7 @@
         cell.detailTextLabel.numberOfLines = 0;
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
 
-        ABCSwitch *switchControl = [[NSClassFromString(@"ABCSwitch") alloc] init];
+        UISwitch *switchControl = [[UISwitch alloc] init];
         switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
         [switchControl addTarget:self action:@selector(toggleSwitch:) forControlEvents:UIControlEventValueChanged];
         switchControl.tag = indexPath.row;

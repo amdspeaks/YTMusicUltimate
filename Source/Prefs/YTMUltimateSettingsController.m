@@ -110,7 +110,7 @@
         cell.imageView.image = [UIImage systemImageNamed:@"power"];
         cell.imageView.tintColor = [UIColor colorWithRed:230/255.0 green:75/255.0 blue:75/255.0 alpha:255/255.0];
 
-        ABCSwitch *masterSwitch = [[NSClassFromString(@"ABCSwitch") alloc] init];
+        UISwitch *masterSwitch = [[UISwitch alloc] init];
         masterSwitch.onTintColor = [UIColor colorWithRed:230/255.0 green:75/255.0 blue:75/255.0 alpha:255/255.0];
         [masterSwitch addTarget:self action:@selector(toggleMasterSwitch:) forControlEvents:UIControlEventValueChanged];
         masterSwitch.on = [YTMUltimateDict[@"YTMUltimateIsEnabled"] boolValue];

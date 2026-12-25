@@ -30,7 +30,17 @@
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return 3;
+    return self.themeSettings.count;
+}
+
+- (NSArray<NSDictionary *> *)themeSettings {
+    return @[
+        @{@"title": LOC(@"OLED_DARK_THEME"), @"desc": LOC(@"OLED_DARK_THEME_DESC"), @"key": @"oledTheme"},
+#ifndef YTMU_LIVECONTAINER
+        @{@"title": LOC(@"OLED_DARK_KEYBOARD"), @"desc": LOC(@"OLED_DARK_KEYBOARD_DESC"), @"key": @"oledKeyboard"},
+#endif
+        @{@"title": LOC(@"LOW_CONTRAST"), @"desc": LOC(@"LOW_CONTRAST_DESC"), @"key": @"lowContrast"}
+    ];
 }
 
 -(UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath{
@@ -45,13 +55,7 @@
     if (indexPath.section == 0) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell1"];
         
-        NSArray *settingsData = @[
-            @{@"title": LOC(@"OLED_DARK_THEME"), @"desc": LOC(@"OLED_DARK_THEME_DESC"), @"key": @"oledTheme"},
-            @{@"title": LOC(@"OLED_DARK_KEYBOARD"), @"desc": LOC(@"OLED_DARK_KEYBOARD_DESC"), @"key": @"oledKeyboard"},
-            @{@"title": LOC(@"LOW_CONTRAST"), @"desc": LOC(@"LOW_CONTRAST_DESC"), @"key": @"lowContrast"}
-        ];
-
-        NSDictionary *data = settingsData[indexPath.row];
+        NSDictionary *data = self.themeSettings[indexPath.row];
 
         cell.textLabel.text = data[@"title"];
         cell.textLabel.adjustsFontSizeToFitWidth = YES;
@@ -59,7 +63,7 @@
         cell.detailTextLabel.numberOfLines = 0;
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
 
-        ABCSwitch *switchControl = [[NSClassFromString(@"ABCSwitch") alloc] init];
+        UISwitch *switchControl = [[UISwitch alloc] init];
         switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
         [switchControl addTarget:self action:@selector(toggleSwitch:) forControlEvents:UIControlEventValueChanged];
         switchControl.tag = indexPath.row;
@@ -75,13 +79,7 @@
 }
 
 - (void)toggleSwitch:(UISwitch *)sender {
-    NSArray *settingsData = @[
-        @{@"key": @"oledTheme"},
-        @{@"key": @"oledKeyboard"},
-        @{@"key": @"lowContrast"}
-    ];
-
-    NSDictionary *data = settingsData[sender.tag];
+    NSDictionary *data = self.themeSettings[sender.tag];
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
 
