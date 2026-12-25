@@ -319,12 +319,16 @@ static __weak id<YTMUScrubSession> recentSequencer;
 @property(nonatomic, weak) id<YTMUSequenceOwner> owner;
 @property(nonatomic) unsigned generation;
 @property(nonatomic) BOOL requested;
+@property(nonatomic) BOOL afterFade;
+@property(nonatomic) uint64_t lastRequest;
+@property(nonatomic) double retryLeft;
 @end
 @implementation YTMUSequenceCheck
 @end
 
 static char checkKey;
 static __weak id<YTMUSequenceOwner> sequenceOwner;
+static __weak id<YTMULocalQueue> localPlayer;
 
 static BOOL stillActive(id<YTMULocalQueue> local, YTMUSequenceCheck *check) {
     id<YTMULocalQueue> session = check.session;
@@ -335,14 +339,41 @@ static BOOL stillActive(id<YTMULocalQueue> local, YTMUSequenceCheck *check) {
         [local contentVideo] == video && ![local isMDXActive];
 }
 
+// A prefetch evaluation alone can wait for the ordinary three-second
+// deadline. Ask the same delegate as the timeline manager, without
+// replacing the queue or issuing a playback command.
+static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *check,
+                               double left, BOOL seek) {
+    if (!local || !check || !stillActive(local, check) ||
+        !isfinite(left) || left <= 0 || left > 22) return;
+    if ((seek || !check.afterFade) && !YTMUCrossfadeQueueEnabled()) return;
+    id<YTMUSequenceOwner> owner = check.owner;
+    if (owner && (owner != sequenceOwner || [owner isMDXActive] ||
+                  [owner isLoopingOnSingleItemEnabled])) return;
+    if ([check.session upcomingPlaybackTimeline]) {
+        recordFade("Next already prepared", 0, left, NAN);
+        return;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (check.lastRequest && now - check.lastRequest < 1000000000ULL) return;
+    check.lastRequest = now;
+    check.requested = YES;
+    // The initial check can be outside the app's loading window. Allow
+    // one more check inside it, with four seconds to prepare the audio.
+    double retry = YTMUCrossfadeQueueEnabled() ? YTMUCrossfadeDuration() + 4 : 0;
+    check.retryLeft = !seek && left > retry + 1 ? retry : 0;
+    recordFade(seek ? "Seek request, left" : "Request next, left", 0, left, NAN);
+    [local videoSequencerDidRequestPrefetch:check.session];
+}
+
 %hook YTLocalPlaybackController
 - (void)videoSequencer:(id)session didActivateVideo:(id)video {
     %orig;
     objc_setAssociatedObject(self, &checkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     unsigned generation = atomic_load(&handoffs);
     uint64_t stamp = atomic_load(&handoffTime);
-    if (!generation || !stamp || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - stamp > 3000000000ULL ||
-        !video || !NSThread.isMainThread ||
+    BOOL afterFade = generation && stamp && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - stamp <= 3000000000ULL;
+    if (!video || !NSThread.isMainThread ||
         ![session respondsToSelector:@selector(activeVideo)] ||
         ![session respondsToSelector:@selector(activeVideoController)] ||
         ![session respondsToSelector:@selector(upcomingPlaybackTimeline)]) return;
@@ -350,7 +381,9 @@ static BOOL stillActive(id<YTMULocalQueue> local, YTMUSequenceCheck *check) {
     check.session = session;
     check.video = video;
     check.generation = generation;
-    recordFade("Post-fade activation", 0, NAN, NAN);
+    check.afterFade = afterFade;
+    localPlayer = (id)self;
+    recordFade(afterFade ? "Post-fade activation" : "Track activation", 0, NAN, NAN);
     objc_setAssociatedObject(self, &checkKey, check, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak id<YTMULocalQueue> weakLocal = (id)self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -359,7 +392,7 @@ static BOOL stillActive(id<YTMULocalQueue> local, YTMUSequenceCheck *check) {
         recentSequencer = check.session;
         id<YTMUSequenceOwner> owner = sequenceOwner;
         check.owner = owner;
-        if (!owner || [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
+        if (!afterFade || !owner || [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
             [check.session upcomingPlaybackTimeline]) return;
         recordFade([owner upcomingVideoID] ? "Refresh next item" : "Rebuild sequence", 0, NAN, NAN);
         [owner scheduleSetSequenceForQueueModification];
@@ -370,25 +403,24 @@ static BOOL stillActive(id<YTMULocalQueue> local, YTMUSequenceCheck *check) {
     %orig;
     if (!NSThread.isMainThread) return;
     YTMUSequenceCheck *check = objc_getAssociatedObject(self, &checkKey);
-    if (!check || check.requested || check.video != video) return;
+    if (!check || check.video != video) return;
     double left = secondsLeft([check.session activeVideoController], position);
+    if (left > 24) {
+        check.requested = NO;
+        check.retryLeft = 0;
+    }
+    if (check.requested && check.retryLeft > 0 && left <= check.retryLeft && left >= 4) {
+        check.retryLeft = 0;
+        check.requested = NO;
+    }
+    if (check.requested) return;
     if (!isfinite(left) || left > 22 || left <= 0) return;
     id<YTMULocalQueue> local = (id)self;
-    if (!stillActive(local, check)) return;
+    if (!stillActive(local, check) || (!check.afterFade && !YTMUCrossfadeQueueEnabled())) return;
     check.requested = YES;
     __weak id<YTMULocalQueue> weakLocal = local;
     dispatch_async(dispatch_get_main_queue(), ^{
-        id<YTMULocalQueue> current = weakLocal;
-        if (!current || !stillActive(current, check)) return;
-        id<YTMUSequenceOwner> owner = check.owner;
-        if (owner && (owner != sequenceOwner || [owner isMDXActive] ||
-                      [owner isLoopingOnSingleItemEnabled])) return;
-        if ([check.session upcomingPlaybackTimeline]) {
-            recordFade("Next already prepared", 0, left, NAN);
-            return;
-        }
-        recordFade("Request next, left", 0, left, NAN);
-        [current videoSequencerDidRequestPrefetch:check.session];
+        if (check.requested) requestMissingItem(weakLocal, check, left, NO);
     });
 }
 
@@ -436,6 +468,10 @@ void YTMURefreshQueueAfterFadeOff(void) {
                 objc_getAssociatedObject(active, &scrubKey) != token || !YTMUCrossfadeQueueEnabled()) return;
             recordFade("Seek left, recheck", 0, left, NAN);
             [owner restartPrefetchEvaluation];
+            id<YTMULocalQueue> local = localPlayer;
+            YTMUSequenceCheck *check = local ? objc_getAssociatedObject(local, &checkKey) : nil;
+            if (left >= 4 && check.session == owner && [owner activeVideoController] == active)
+                requestMissingItem(local, check, left, YES);
         });
     }
 }
@@ -494,7 +530,7 @@ void YTMURefreshQueueAfterFadeOff(void) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v17 | Left / fade in seconds\n"
+        @"Crossfade v18 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
