@@ -92,12 +92,14 @@ void YTMUSetCrossfadeEnabled(BOOL enabled) {
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:pendingEnabled];
     id<MusicPreferences> prefs = currentPrefs;
     if (prefs) (void)[prefs isCrossfadeEnabled];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"YTMU.Crossfade.Changed" object:nil];
 }
 
 void YTMUSetCrossfadeDuration(NSInteger seconds) {
     [NSUserDefaults.standardUserDefaults setInteger:bounded(seconds) forKey:pendingDuration];
     id<MusicPreferences> prefs = currentPrefs;
     if (prefs) (void)[prefs crossfadeDuration];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"YTMU.Crossfade.Changed" object:nil];
 }
 
 static Method boolGetter(Class cls, SEL sel) {

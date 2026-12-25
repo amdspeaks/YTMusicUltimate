@@ -365,7 +365,7 @@ static double secondsLeft(id<YTMUScrubSession> controller, id<YTMUScrubSession> 
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v14 | Left / fade in seconds\n"
+        @"Crossfade v15 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
