@@ -30,6 +30,52 @@ static atomic_uint playback, engine, cleared, commits, extended;
 static atomic_uint retried, accepted, refused;
 static atomic_uint migrationOn, migrationOff, attached, unplanned;
 static atomic_uint capable, otherPlayer, noItem;
+static atomic_uint late, seekLate, mismatch, notReady, shortened, armed, lastMs;
+
+// 9.51.1 reads the same transition's duration for the window check, both
+// volume envelopes and the next player. Keep those reads in sync without
+// mutating a queued transition or changing the user's chosen duration.
+typedef struct {
+    __unsafe_unretained id player, target, transition;
+    double limit;
+} FadeCommit;
+static _Thread_local FadeCommit *currentCommit;
+
+@protocol YTMUClipClock <NSObject>
+- (double)remainingTimeInClip:(id)clip seekTarget:(id)target;
+@end
+@protocol YTMUFadeDuration <NSObject>
+- (double)duration;
+@end
+
+%hook YTCrossfadeTransition
+- (double)additionalPrefetchDuration {
+    double lead = %orig;
+    if (!isfinite(lead) || lead <= 0 || lead > 12 || !YTMUCrossfadeQueueEnabled()) return lead;
+    atomic_fetch_add(&extended, 1);
+    return lead + 10.0;
+}
+%end
+
+%hook MLAudioCrossfadeTransition
+- (double)duration {
+    double seconds = %orig;
+    FadeCommit *frame = currentCommit;
+    if (frame && frame->transition == self && frame->limit > 0 && seconds > frame->limit)
+        return frame->limit;
+    return seconds;
+}
+%end
+
+%hook MLHAMQueuePlayerContext
+- (void)setCrossfadeDuration:(double)duration {
+    if (isfinite(duration) && duration > 0 && duration <= 12) {
+        atomic_fetch_add(&armed, 1);
+        atomic_store(&lastMs, (unsigned)lround(duration * 1000));
+    }
+    %orig;
+}
+%end
 
 @protocol YTMUQueueResponse <NSObject>
 - (BOOL)isLivePlayback;
@@ -89,9 +135,12 @@ static id nextResponse(id items) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v9 | Calls this session\n"
+        @"Crossfade v10 | Calls this session\n"
+        @"Starts %u | Armed %u | Last %.2f s\n"
+        @"Late %u | Seek late %u | Shortened %u\n"
+        @"Mismatch %u | Not ready %u\n"
         @"Mixer %u | Fade in %u | Out %u\n"
-        @"Attempts %u | Starts %u\n"
+        @"Playback checks %u\n"
         @"Full path native %u | Enabled by tweak %u\n"
         @"Handed off with fade %u | Without %u\n"
         @"Item supports fade %u | Other %u | Nil %u\n"
@@ -101,11 +150,14 @@ NSString *YTMUCrossfadeStatus(void) {
         @"Gapless yes %u | No %u\n"
         @"Retried %u | Timeline yes %u | No %u\n"
         @"Engine fades %u | Nil %u\n"
-        @"Commits %u | Extra buffers %u\n"
+        @"Commits %u | Prefetch extensions %u\n"
         @"Eligible %u | Excluded %u\n"
         @"Drop requests %u | Rejections %u",
+        atomic_load(&started), atomic_load(&armed), atomic_load(&lastMs) / 1000.0,
+        atomic_load(&late), atomic_load(&seekLate), atomic_load(&shortened),
+        atomic_load(&mismatch), atomic_load(&notReady),
         atomic_load(&mixerCalls), atomic_load(&fadeInSamples), atomic_load(&fadeOutSamples),
-        atomic_load(&attempts), atomic_load(&started),
+        atomic_load(&attempts),
         atomic_load(&migrationOn), atomic_load(&migrationOff),
         atomic_load(&attached), atomic_load(&unplanned),
         atomic_load(&capable), atomic_load(&otherPlayer), atomic_load(&noItem),
@@ -134,7 +186,7 @@ NSString *YTMUCrossfadeStatus(void) {
 }
 %end
 
-// Let the native transition supply its own buffer lead.
+// Allow the sequencer to use the transition's extra buffer lead.
 %hook YTColdConfigIosPlayerClientSharedConfigImpl
 - (BOOL)enableVolumeFading {
     return YTMUCrossfadeAvailable() ? YES : %orig;
@@ -223,11 +275,35 @@ NSString *YTMUCrossfadeStatus(void) {
 }
 - (void)commitTransitionEffectsWithSeekTarget:(id)target logWindowSuppression:(BOOL)log {
     atomic_fetch_add(&commits, 1);
-    %orig;
+    FadeCommit frame = { self, target, nil, 0 };
+    FadeCommit *saved = currentCommit;
+    currentCommit = &frame;
+    @try {
+        %orig;
+    } @finally {
+        currentCommit = saved;
+    }
 }
-- (void)setAdditionalPrefetchDuration:(double)duration {
-    if (duration > 0) atomic_fetch_add(&extended, 1);
-    %orig;
+- (BOOL)shouldApplyTransitionEffect:(id)effect previousClip:(id)previous toClip:(id)next {
+    FadeCommit *frame = currentCommit;
+    if (!frame || frame->player != self) return %orig;
+    frame->transition = nil;
+    frame->limit = 0;
+    BOOL allowed = %orig;
+    id<YTMUClipClock> clock = (id)self;
+    if (allowed && previous && [effect isKindOfClass:NSClassFromString(@"MLAudioCrossfadeTransition")] &&
+        [clock respondsToSelector:@selector(remainingTimeInClip:seekTarget:)] &&
+        YTMUCrossfadeQueueEnabled()) {
+        double remaining = [clock remainingTimeInClip:previous seekTarget:frame->target];
+        double duration = [(id<YTMUFadeDuration>)effect duration];
+        // Preserve a second of setup time and at least one second of overlap.
+        if (isfinite(remaining) && remaining >= 2 && remaining <= duration && duration <= 12) {
+            frame->transition = effect;
+            frame->limit = remaining - 1;
+            atomic_fetch_add(&shortened, 1);
+        }
+    }
+    return allowed;
 }
 - (long long)maybeSpawnCrossfadeWithTransitionContext:(id)context {
     atomic_fetch_add(&attempts, 1);
@@ -241,8 +317,14 @@ NSString *YTMUCrossfadeStatus(void) {
     atomic_fetch_add(&requested, 1);
     %orig;
 }
-- (void)logCrossfadeTransitionRejected:(id)transition previousClip:(id)previous toClip:(id)next {
+- (void)logCrossfadeTransitionRejected:(id)reason previousClip:(id)previous toClip:(id)next {
     atomic_fetch_add(&rejected, 1);
+    if ([reason isKindOfClass:NSString.class]) {
+        if ([reason hasPrefix:@"r.in_window;"]) atomic_fetch_add(&late, 1);
+        else if ([reason hasPrefix:@"r.seek_into_window;"]) atomic_fetch_add(&seekLate, 1);
+        else if ([reason hasPrefix:@"r.act_mismatch;"]) atomic_fetch_add(&mismatch, 1);
+        else if ([reason hasPrefix:@"r.not_ready;"]) atomic_fetch_add(&notReady, 1);
+    }
     %orig;
 }
 %end
