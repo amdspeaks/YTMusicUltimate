@@ -1,6 +1,9 @@
 #import "YTMCrossfade.h"
 #include <stdatomic.h>
 #include <math.h>
+#import <objc/runtime.h>
+#include <os/lock.h>
+#include <time.h>
 
 // Limit the curve to audio effects evaluated by the multi-player mixer.
 // Its render callbacks must not touch preferences or schedule UI work.
@@ -31,6 +34,113 @@ static atomic_uint retried, accepted, refused;
 static atomic_uint migrationOn, migrationOff, attached, unplanned;
 static atomic_uint capable, otherPlayer, noItem;
 static atomic_uint late, seekLate, mismatch, notReady, shortened, armed, lastMs;
+
+// Bounded, memory-only event history. No URLs, CPNs or raw log messages.
+// Keep the mixer path allocation-free. Format only on the settings screen.
+typedef struct {
+    double stamp, value, second;
+    const char *label;
+    unsigned tag;
+} FadeEvent;
+enum { historySize = 20 };
+static FadeEvent history[historySize];
+static unsigned cursor;
+static os_unfair_lock historyLock = OS_UNFAIR_LOCK_INIT;
+static atomic_uint droppedEvents, serial;
+static char traceKey, bufferedKey;
+
+static void recordFade(const char *label, unsigned tag, double value, double second) {
+    if (!os_unfair_lock_trylock(&historyLock)) {
+        atomic_fetch_add(&droppedEvents, 1);
+        return;
+    }
+    double now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e9;
+    history[cursor++ % historySize] = (FadeEvent){now, value, second, label, tag};
+    os_unfair_lock_unlock(&historyLock);
+}
+
+static unsigned traceNumber(id object) {
+    if (!object) return 0;
+    NSNumber *tag = objc_getAssociatedObject(object, &traceKey);
+    if (!tag) {
+        tag = @(atomic_fetch_add(&serial, 1) + 1);
+        objc_setAssociatedObject(object, &traceKey, tag, OBJC_ASSOCIATION_RETAIN);
+    }
+    return tag.unsignedIntValue;
+}
+
+static NSString *fadeHistory(void) {
+    FadeEvent copy[historySize];
+    os_unfair_lock_lock(&historyLock);
+    unsigned count = MIN(cursor, (unsigned)historySize);
+    for (unsigned i = 0; i < count; ++i)
+        copy[i] = history[(cursor - count + i) % historySize];
+    os_unfair_lock_unlock(&historyLock);
+    NSMutableString *out = [NSMutableString stringWithString:@"Timeline in seconds | oldest first"];
+    if (!count) [out appendString:@"\nWaiting for playback"];
+    for (unsigned i = 0; i < count; ++i) {
+        FadeEvent e = copy[i];
+        [out appendFormat:@"\n+%.2f  %s", e.stamp - copy[0].stamp, e.label];
+        if (e.tag) [out appendFormat:@" #%u", e.tag];
+        if (isfinite(e.value)) [out appendFormat:@" %.2f", e.value];
+        if (isfinite(e.second)) [out appendFormat:@" / %.2f", e.second];
+    }
+    if (atomic_load(&droppedEvents))
+        [out appendFormat:@"\nMissed events %u", atomic_load(&droppedEvents)];
+    return out;
+}
+
+@protocol YTMUFetchInfo <NSObject>
+- (long long)result;
+- (double)mediaTimeToKickSabrPrefetch;
+@end
+
+%hook YTUpcomingPlaybackManager
+- (id)maybeStartPrefetchForPlayback:(id)item isFirstUpcomingPlayback:(BOOL)first {
+    id<YTMUFetchInfo> info = %orig;
+    if (first && [info isKindOfClass:NSClassFromString(@"YTUpcomingPlaybackManagerPrefetchResultInfo")] &&
+        [info respondsToSelector:@selector(result)]) {
+        // In 9.51.1 result 8 follows installing the timed prefetch observer.
+        long long code = [info result];
+        id<YTMUFetchInfo> manager = (id)self;
+        if (code == 8 && [manager respondsToSelector:@selector(mediaTimeToKickSabrPrefetch)])
+            recordFade("Deferred to track time", 0, [manager mediaTimeToKickSabrPrefetch], NAN);
+        else if (code == 5) recordFade("Prefetch disabled", 0, NAN, NAN);
+        else if (code == 7) recordFade("Prefetch restricted", 0, NAN, NAN);
+    }
+    return info;
+}
+- (void)upcomingPlayerTransitionController:(id)controller didFetchUpcomingPlayablePlaybackData:(id)data {
+    if (data) recordFade("Playable data", traceNumber(controller), NAN, NAN);
+    %orig;
+}
+%end
+
+static _Thread_local unsigned resolving;
+%hook YTUpcomingPlayerTransitionController
+- (void)prefetchPlayerTransition {
+    unsigned saved = resolving;
+    resolving = traceNumber(self);
+    @try { %orig; } @finally { resolving = saved; }
+}
+%end
+
+%hook YTVideoResolver
+- (void)resolveVideoWithPrefetchContext:(id)context {
+    if (resolving) {
+        // The caller stores truncated whole seconds on the prefetch proto.
+        double lead = NAN;
+        @try {
+            if ([context respondsToSelector:NSSelectorFromString(@"playbackBeginsInSeconds")]) {
+                id value = [context valueForKey:@"playbackBeginsInSeconds"];
+                if ([value isKindOfClass:NSNumber.class]) lead = [value doubleValue];
+            }
+        } @catch (NSException *exception) { lead = NAN; }
+        recordFade("Request, seconds left", resolving, lead, NAN);
+    }
+    %orig;
+}
+%end
 
 // 9.51.1 reads the same transition's duration for the window check, both
 // volume envelopes and the next player. Keep those reads in sync without
@@ -72,6 +182,7 @@ static _Thread_local FadeCommit *currentCommit;
     if (isfinite(duration) && duration > 0 && duration <= 12) {
         atomic_fetch_add(&armed, 1);
         atomic_store(&lastMs, (unsigned)lround(duration * 1000));
+        recordFade("Armed", 0, duration, NAN);
     }
     %orig;
 }
@@ -135,7 +246,8 @@ static id nextResponse(id items) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v10 | Calls this session\n"
+        @"Crossfade v11 | Left / fade in seconds\n"
+        @"%@\n"
         @"Starts %u | Armed %u | Last %.2f s\n"
         @"Late %u | Seek late %u | Shortened %u\n"
         @"Mismatch %u | Not ready %u\n"
@@ -153,7 +265,7 @@ NSString *YTMUCrossfadeStatus(void) {
         @"Commits %u | Prefetch extensions %u\n"
         @"Eligible %u | Excluded %u\n"
         @"Drop requests %u | Rejections %u",
-        atomic_load(&started), atomic_load(&armed), atomic_load(&lastMs) / 1000.0,
+        fadeHistory(), atomic_load(&started), atomic_load(&armed), atomic_load(&lastMs) / 1000.0,
         atomic_load(&late), atomic_load(&seekLate), atomic_load(&shortened),
         atomic_load(&mismatch), atomic_load(&notReady),
         atomic_load(&mixerCalls), atomic_load(&fadeInSamples), atomic_load(&fadeOutSamples),
@@ -242,6 +354,22 @@ NSString *YTMUCrossfadeStatus(void) {
 %hook MLHAMMultiPlayerItem
 - (void)setIncomingTransition:(id)transition {
     atomic_fetch_add(transition ? &engine : &cleared, 1);
+    if (transition) {
+        recordFade("Player item", traceNumber(self), NAN, NAN);
+    } else {
+        objc_setAssociatedObject(self, &traceKey, nil, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(self, &bufferedKey, nil, OBJC_ASSOCIATION_RETAIN);
+    }
+    %orig;
+}
+- (void)playerItem:(id)item bufferedMediaTimeDidChangeToTime:(double)time {
+    if (isfinite(time) && time > 0 && !objc_getAssociatedObject(self, &bufferedKey)) {
+        NSNumber *tag = objc_getAssociatedObject(self, &traceKey);
+        if (tag) {
+            objc_setAssociatedObject(self, &bufferedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+            recordFade("Buffer time", tag.unsignedIntValue, time, NAN);
+        }
+    }
     %orig;
 }
 %end
@@ -296,6 +424,7 @@ NSString *YTMUCrossfadeStatus(void) {
         YTMUCrossfadeQueueEnabled()) {
         double remaining = [clock remainingTimeInClip:previous seekTarget:frame->target];
         double duration = [(id<YTMUFadeDuration>)effect duration];
+        recordFade(isfinite(remaining) ? "Check left / fade" : "Clock unknown, fade", 0, remaining, duration);
         // Preserve a second of setup time and at least one second of overlap.
         if (isfinite(remaining) && remaining >= 2 && remaining <= duration && duration <= 12) {
             frame->transition = effect;
@@ -311,6 +440,7 @@ NSString *YTMUCrossfadeStatus(void) {
 }
 - (void)spawnCrossfadeWithActiveContext:(id)active activeClip:(id)clip nextContext:(id)next {
     atomic_fetch_add(&started, 1);
+    recordFade("Start called", 0, NAN, NAN);
     %orig;
 }
 - (void)requestCrossfadeDropAtMediaTime:(double)time activeContext:(id)active {
@@ -320,6 +450,16 @@ NSString *YTMUCrossfadeStatus(void) {
 - (void)logCrossfadeTransitionRejected:(id)reason previousClip:(id)previous toClip:(id)next {
     atomic_fetch_add(&rejected, 1);
     if ([reason isKindOfClass:NSString.class]) {
+        // Only consume the numeric suffix of the native diagnostic.
+        NSString *message = reason;
+        NSRange suffix = [message rangeOfString:@";xfd." options:NSBackwardsSearch];
+        if (suffix.location != NSNotFound) {
+            NSScanner *scanner = [NSScanner scannerWithString:[message substringFromIndex:NSMaxRange(suffix)]];
+            double fade = NAN, left = NAN;
+            if ([scanner scanDouble:&fade] && [scanner scanString:@";rem." intoString:NULL])
+                [scanner scanDouble:&left];
+            recordFade(isfinite(left) ? "Rejected left / fade" : "Rejected, unknown left", 0, left, fade);
+        } else recordFade("Rejected", 0, NAN, NAN);
         if ([reason hasPrefix:@"r.in_window;"]) atomic_fetch_add(&late, 1);
         else if ([reason hasPrefix:@"r.seek_into_window;"]) atomic_fetch_add(&seekLate, 1);
         else if ([reason hasPrefix:@"r.act_mismatch;"]) atomic_fetch_add(&mismatch, 1);
