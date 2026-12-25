@@ -4,8 +4,6 @@
 // Native crossfade preferences checked against YouTube Music 9.31.4 and 9.51.1.
 @protocol MusicPreferences
 - (BOOL)isCrossfadeEnabled;
-- (BOOL)boolForKey:(NSString *)key;
-- (void)setBool:(BOOL)value forKey:(NSString *)key;
 - (long long)crossfadeDuration;
 - (void)setCrossfadeDuration:(long long)seconds;
 - (void)setCrossfadeEnabled:(BOOL)enabled;
@@ -38,14 +36,17 @@ static void prepare(id<MusicPreferences> prefs) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSNumber *seconds = [defaults objectForKey:pendingDuration];
     NSNumber *enabled = [defaults objectForKey:pendingEnabled];
-    BOOL first = ![prefs boolForKey:initializedKey];
+    BOOL first = ![defaults boolForKey:initializedKey];
     if (!first && !seconds && !enabled) return;
     if (seconds) [defaults removeObjectForKey:pendingDuration];
     if (enabled) [defaults removeObjectForKey:pendingEnabled];
-    if (first) [prefs setBool:YES forKey:initializedKey];
+    if (first) [defaults setBool:YES forKey:initializedKey];
     if (seconds || (first && originalDuration(prefs, @selector(crossfadeDuration)) <= 0))
         [prefs setCrossfadeDuration:bounded(seconds.integerValue)];
-    if (enabled || first) [prefs setCrossfadeEnabled:enabled ? enabled.boolValue : YES];
+    if (enabled || first) {
+        NSNumber *previous = enabled ?: [defaults objectForKey:lastEnabled];
+        [prefs setCrossfadeEnabled:previous ? previous.boolValue : YES];
+    }
 }
 
 static BOOL readEnabled(id<MusicPreferences> prefs, SEL cmd) {
@@ -102,19 +103,22 @@ static Method boolGetter(Class cls, SEL sel) {
 
 __attribute__((constructor))
 static void enableNativeCrossfade(void) {
-    Class config = objc_getClass("YTColdConfig");
-    Class prefs = objc_getClass("YTUserDefaults");
-    Method appFlag = boolGetter(config, sel_registerName("musicPlaybackClientConfigIosEnableCrossfade"));
-    Method playerFlag = boolGetter(config, sel_registerName("iosPlayerClientSharedConfigEnableCrossfade"));
+    // YTMSettingsImpl dispatches changes to the active sequencer. Writing
+    // YTUserDefaults directly leaves transitions in an existing queue stale.
+    Class prefs = objc_getClass("YTMSettingsImpl");
+    // These accessors read experiment flags independently of YTColdConfig.
+    Method appFlag = boolGetter(objc_getClass("YTColdConfigMusicPlaybackClientConfigImpl"),
+                                sel_registerName("iosEnableCrossfade"));
+    Method playerFlag = boolGetter(objc_getClass("YTColdConfigIosPlayerClientSharedConfigImpl"),
+                                   sel_registerName("enableCrossfade"));
+    Method globalFlag = boolGetter(objc_getClass("YTColdConfigIosClientGlobalConfigImpl"),
+                                   sel_registerName("enableCrossfade"));
     Method enabled = boolGetter(prefs, sel_registerName("isCrossfadeEnabled"));
     Method duration = class_getInstanceMethod(prefs, @selector(crossfadeDuration));
     char type[8] = {0};
     if (duration) method_getReturnType(duration, type, sizeof(type));
     if (type[0] != @encode(long long)[0] || method_getNumberOfArguments(duration) != 2) return;
-    if (!appFlag || !playerFlag || !enabled ||
-        !class_getInstanceMethod(prefs, @selector(boolForKey:)) ||
-        !class_getInstanceMethod(prefs, @selector(setBool:forKey:)) ||
-        !class_getInstanceMethod(prefs, @selector(crossfadeDuration)) ||
+    if (!appFlag || !playerFlag || !globalFlag || !enabled ||
         !class_getInstanceMethod(prefs, @selector(setCrossfadeDuration:)) ||
         !class_getInstanceMethod(prefs, @selector(setCrossfadeEnabled:))) return;
 
@@ -124,5 +128,15 @@ static void enableNativeCrossfade(void) {
     method_setImplementation(enabled, (IMP)readEnabled);
     method_setImplementation(appFlag, (IMP)crossfadeAvailable);
     method_setImplementation(playerFlag, (IMP)crossfadeAvailable);
+    method_setImplementation(globalFlag, (IMP)crossfadeAvailable);
+    // Some callers use the facade instead of the grouped configuration.
+    Class config = objc_getClass("YTColdConfig");
+    const char *selectors[] = {"musicPlaybackClientConfigIosEnableCrossfade",
+                               "iosPlayerClientSharedConfigEnableCrossfade",
+                               "iosClientGlobalConfigEnableCrossfade"};
+    for (size_t i = 0; i < sizeof(selectors) / sizeof(*selectors); i++) {
+        Method flag = boolGetter(config, sel_registerName(selectors[i]));
+        if (flag) method_setImplementation(flag, (IMP)crossfadeAvailable);
+    }
     available = YES;
 }
