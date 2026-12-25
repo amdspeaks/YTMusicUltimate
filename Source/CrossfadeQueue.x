@@ -7,6 +7,8 @@ static atomic_uint requested, started, rejected, attempts;
 static atomic_uint upcoming, blocked, compatible, incompatible;
 static atomic_uint playback, engine, cleared, commits, extended;
 static atomic_uint retried, accepted, refused;
+static atomic_uint migrationOn, migrationOff, attached, unplanned;
+static atomic_uint capable, otherPlayer, noItem;
 
 @protocol YTMUQueueResponse <NSObject>
 - (BOOL)isLivePlayback;
@@ -48,6 +50,15 @@ static id nextResponse(id items) {
 %end
 
 %hook YTQueuePlaybackTimelineManager
+- (id)createPlayerItemForVideoController:(id)controller reloadContext:(id)context {
+    id item = %orig;
+    if (!item) atomic_fetch_add(&noItem, 1);
+    else if ([item respondsToSelector:NSSelectorFromString(@"setIncomingTransition:")])
+        atomic_fetch_add(&capable, 1);
+    else atomic_fetch_add(&otherPlayer, 1);
+    return item;
+}
+
 - (BOOL)canEnqueuePlaybackTimeline:(id)timeline {
     BOOL result = %orig;
     atomic_fetch_add(result ? &accepted : &refused, 1);
@@ -57,7 +68,10 @@ static id nextResponse(id items) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v7 | Calls this session\n"
+        @"Crossfade v8 | Calls this session\n"
+        @"Full path native %u | Enabled by tweak %u\n"
+        @"Handed off with fade %u | Without %u\n"
+        @"Item supports fade %u | Other %u | Nil %u\n"
         @"Plans %u | Missing %u\n"
         @"Playback items with fade %u\n"
         @"Queue allowed %u | Blocked %u\n"
@@ -68,6 +82,9 @@ NSString *YTMUCrossfadeStatus(void) {
         @"Eligible %u | Excluded %u\n"
         @"Attempts %u | Starts %u\n"
         @"Drop requests %u | Rejections %u",
+        atomic_load(&migrationOn), atomic_load(&migrationOff),
+        atomic_load(&attached), atomic_load(&unplanned),
+        atomic_load(&capable), atomic_load(&otherPlayer), atomic_load(&noItem),
         atomic_load(&planned), atomic_load(&missing), atomic_load(&playback),
         atomic_load(&upcoming), atomic_load(&blocked),
         atomic_load(&compatible), atomic_load(&incompatible),
@@ -79,6 +96,21 @@ NSString *YTMUCrossfadeStatus(void) {
         atomic_load(&requested), atomic_load(&rejected)];
 }
 
+// In 9.51.1 both the sequencer and timeline cache this choice at init.
+// Keep the path consistent even if the user changes the switch mid-queue.
+// The native settings object still controls whether a fade is planned.
+%hook YTSingleVideo
+- (void)setPlayerPlayback:(id)playbackItem {
+    %orig;
+    id<YTMUQueueResponse> item = playbackItem;
+    if (item) {
+        BOOL hasFade = [item respondsToSelector:@selector(incomingTransition)] &&
+                       [item incomingTransition] != nil;
+        atomic_fetch_add(hasFade ? &attached : &unplanned, 1);
+    }
+}
+%end
+
 // Let the native transition supply its own buffer lead.
 %hook YTColdConfigIosPlayerClientSharedConfigImpl
 - (BOOL)enableGaplessContentToContentWithoutPrerollAds {
@@ -87,6 +119,12 @@ NSString *YTMUCrossfadeStatus(void) {
 %end
 
 %hook YTColdConfigIosClientGlobalConfigImpl
+- (BOOL)enablePlayerPlaybackMigration {
+    BOOL original = %orig;
+    if (!YTMUCrossfadeAvailable()) return original;
+    atomic_fetch_add(original ? &migrationOn : &migrationOff, 1);
+    return YES;
+}
 - (BOOL)enableAdditionalPrefetchDuration {
     return YTMUCrossfadeQueueEnabled() ? YES : %orig;
 }
