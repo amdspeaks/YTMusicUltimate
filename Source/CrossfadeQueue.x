@@ -214,6 +214,7 @@ static _Thread_local FadeCommit *currentCommit;
 
 @protocol YTMUClipClock <NSObject>
 - (double)remainingTimeInClip:(id)clip seekTarget:(id)target;
+- (double)mediaTime;
 @end
 @protocol YTMUFadeDuration <NSObject>
 - (double)duration;
@@ -272,11 +273,68 @@ static id nextResponse(id items) {
     return [response respondsToSelector:@selector(playerData)] ? [response playerData] : nil;
 }
 
+// A scrub can jump past the scheduled prefetch callback. Keep the marker
+// on the outgoing controller so it cannot suppress the following song.
+static char scrubKey;
+@protocol YTMUScrubSession <NSObject>
+- (id)activeVideoController;
+- (double)totalMediaTime;
+- (id)currentVideoTime;
+- (double)time;
+- (void)restartPrefetchEvaluation;
+@end
+
+static double secondsLeft(id<YTMUScrubSession> controller, id<YTMUScrubSession> position) {
+    if (![controller respondsToSelector:@selector(totalMediaTime)] ||
+        ![position respondsToSelector:@selector(time)]) return NAN;
+    double length = [controller totalMediaTime], time = [position time];
+    if (!isfinite(length) || length <= 0 || !isfinite(time) || time < 0) return NAN;
+    return fmax(0, length - time);
+}
+
 %hook YTSingleVideoSequencer
+- (void)seekToTime:(id)position toleranceBefore:(double)before toleranceAfter:(double)after seekSource:(int)source {
+    id<YTMUScrubSession> session = (id)self;
+    id controller = [session respondsToSelector:@selector(activeVideoController)] ? [session activeVideoController] : nil;
+    double left = secondsLeft(controller, position);
+    NSObject *token = nil;
+    if (controller) {
+        if (left <= 22 && YTMUCrossfadeQueueEnabled()) token = [NSObject new];
+        objc_setAssociatedObject(controller, &scrubKey, token, OBJC_ASSOCIATION_RETAIN);
+    }
+    %orig;
+    if (token && NSThread.isMainThread && [session respondsToSelector:@selector(restartPrefetchEvaluation)]) {
+        __weak id<YTMUScrubSession> weakSession = session;
+        __weak id weakController = controller;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            id<YTMUScrubSession> owner = weakSession;
+            id active = weakController;
+            if (!active || [owner activeVideoController] != active ||
+                objc_getAssociatedObject(active, &scrubKey) != token || !YTMUCrossfadeQueueEnabled()) return;
+            recordFade("Seek left, recheck", 0, left, NAN);
+            [owner restartPrefetchEvaluation];
+        });
+    }
+}
+
 - (void)setUpcomingPlaybacksInternal:(id)items {
     NSMutableDictionary *context = NSThread.currentThread.threadDictionary;
     id saved = context[queueKey];
     id candidate = YTMUCrossfadeQueueEnabled() ? nextResponse(items) : nil;
+    if (candidate) {
+        id<YTMUScrubSession> session = (id)self;
+        id<YTMUScrubSession> active = [session respondsToSelector:@selector(activeVideoController)] ? [session activeVideoController] : nil;
+        if (active && objc_getAssociatedObject(active, &scrubKey) &&
+            [active respondsToSelector:@selector(currentVideoTime)]) {
+            double left = secondsLeft(active, [active currentVideoTime]);
+            // Do not force a previously incompatible timeline into a late handoff.
+            // Still pass the entire queue to the original implementation.
+            if (left < 4) {
+                recordFade("Seek, native queue", 0, left, NAN);
+                candidate = nil;
+            }
+        }
+    }
     if (candidate) context[queueKey] = candidate;
     else [context removeObjectForKey:queueKey];
     @try {
@@ -307,7 +365,7 @@ static id nextResponse(id items) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v13 | Left / fade in seconds\n"
+        @"Crossfade v14 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
@@ -548,8 +606,11 @@ static BOOL tryDualPlayback(id current, id next) {
         double remaining = [clock remainingTimeInClip:previous seekTarget:frame->target];
         double duration = [(id<YTMUFadeDuration>)effect duration];
         recordFade(isfinite(remaining) ? "Check left / fade" : "Clock unknown, fade", 0, remaining, duration);
-        // Preserve a second of setup time and at least one second of overlap.
-        if (isfinite(remaining) && remaining >= 2 && remaining <= duration && duration <= 12) {
+        // Give explicit seeks more setup time. Preserve v13 for normal playback.
+        id<YTMUClipClock> target = frame->target;
+        BOOL seeking = [target respondsToSelector:@selector(mediaTime)] && isfinite([target mediaTime]);
+        double minimum = seeking ? 4 : 2;
+        if (isfinite(remaining) && remaining >= minimum && remaining <= duration && duration <= 12) {
             frame->transition = effect;
             frame->limit = remaining - 1;
             atomic_fetch_add(&shortened, 1);
