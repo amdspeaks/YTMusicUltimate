@@ -11,6 +11,7 @@ static _Thread_local unsigned mixDepth;
 static atomic_uint mixerCalls, fadeInSamples, fadeOutSamples;
 static atomic_uint trials, handoffs, handoffFailures, pairedGains;
 static _Atomic(uint64_t) lastGain[2];
+static _Atomic(uint64_t) handoffTime;
 
 @protocol YTMUMixEffect <NSObject>
 - (NSUInteger)component;
@@ -294,6 +295,109 @@ static double secondsLeft(id<YTMUScrubSession> controller, id<YTMUScrubSession> 
 
 static __weak id<YTMUScrubSession> recentSequencer;
 
+@protocol YTMUSequenceOwner <NSObject>
+- (BOOL)isMDXActive;
+- (BOOL)isLoopingOnSingleItemEnabled;
+- (void)scheduleSetSequenceForQueueModification;
+- (id)upcomingVideoID;
+@end
+
+@protocol YTMULocalQueue <YTMUScrubSession>
+- (id)activeVideo;
+- (id)contentVideo;
+- (id)upcomingPlaybackTimeline;
+- (BOOL)isMDXActive;
+- (void)videoSequencerDidRequestPrefetch:(id)session;
+@end
+
+// A completed overlap can leave a valid active player but no prepared
+// successor. Use media time, not a wall-clock timer, to track the next
+// preparation window. No polling, forced skip or play command.
+@interface YTMUSequenceCheck : NSObject
+@property(nonatomic, weak) id<YTMULocalQueue> session;
+@property(nonatomic, weak) id video;
+@property(nonatomic, weak) id<YTMUSequenceOwner> owner;
+@property(nonatomic) unsigned generation;
+@property(nonatomic) BOOL requested;
+@end
+@implementation YTMUSequenceCheck
+@end
+
+static char checkKey;
+static __weak id<YTMUSequenceOwner> sequenceOwner;
+
+static BOOL stillActive(id<YTMULocalQueue> local, YTMUSequenceCheck *check) {
+    id<YTMULocalQueue> session = check.session;
+    id video = check.video;
+    return video && session && check.generation == atomic_load(&handoffs) &&
+        objc_getAssociatedObject(local, &checkKey) == check &&
+        [session activeVideo] == video && [local activeVideo] == video &&
+        [local contentVideo] == video && ![local isMDXActive];
+}
+
+%hook YTLocalPlaybackController
+- (void)videoSequencer:(id)session didActivateVideo:(id)video {
+    %orig;
+    objc_setAssociatedObject(self, &checkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    unsigned generation = atomic_load(&handoffs);
+    uint64_t stamp = atomic_load(&handoffTime);
+    if (!generation || !stamp || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - stamp > 3000000000ULL ||
+        !video || !NSThread.isMainThread ||
+        ![session respondsToSelector:@selector(activeVideo)] ||
+        ![session respondsToSelector:@selector(activeVideoController)] ||
+        ![session respondsToSelector:@selector(upcomingPlaybackTimeline)]) return;
+    YTMUSequenceCheck *check = [YTMUSequenceCheck new];
+    check.session = session;
+    check.video = video;
+    check.generation = generation;
+    recordFade("Post-fade activation", 0, NAN, NAN);
+    objc_setAssociatedObject(self, &checkKey, check, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak id<YTMULocalQueue> weakLocal = (id)self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id<YTMULocalQueue> local = weakLocal;
+        if (!local || !stillActive(local, check)) return;
+        recentSequencer = check.session;
+        id<YTMUSequenceOwner> owner = sequenceOwner;
+        check.owner = owner;
+        if (!owner || [owner isMDXActive] || [owner isLoopingOnSingleItemEnabled] ||
+            [check.session upcomingPlaybackTimeline]) return;
+        recordFade([owner upcomingVideoID] ? "Refresh next item" : "Rebuild sequence", 0, NAN, NAN);
+        [owner scheduleSetSequenceForQueueModification];
+    });
+}
+
+- (void)singleVideo:(id)video currentVideoTimeDidChange:(id)position {
+    %orig;
+    if (!NSThread.isMainThread) return;
+    YTMUSequenceCheck *check = objc_getAssociatedObject(self, &checkKey);
+    if (!check || check.requested || check.video != video) return;
+    double left = secondsLeft([check.session activeVideoController], position);
+    if (!isfinite(left) || left > 22 || left <= 0) return;
+    id<YTMULocalQueue> local = (id)self;
+    if (!stillActive(local, check)) return;
+    check.requested = YES;
+    __weak id<YTMULocalQueue> weakLocal = local;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id<YTMULocalQueue> current = weakLocal;
+        if (!current || !stillActive(current, check)) return;
+        id<YTMUSequenceOwner> owner = check.owner;
+        if (owner && (owner != sequenceOwner || [owner isMDXActive] ||
+                      [owner isLoopingOnSingleItemEnabled])) return;
+        if ([check.session upcomingPlaybackTimeline]) {
+            recordFade("Next already prepared", 0, left, NAN);
+            return;
+        }
+        recordFade("Request next, left", 0, left, NAN);
+        [current videoSequencerDidRequestPrefetch:check.session];
+    });
+}
+
+- (void)didFinishContentSequenceForVideoSequencer:(id)session {
+    recordFade("Sequence finished", 0, NAN, NAN);
+    %orig;
+}
+%end
+
 void YTMURefreshQueueAfterFadeOff(void) {
     // Let the settings callback remove incoming transitions before asking
     // the same controller to reevaluate its queue. Never issue play or next.
@@ -390,7 +494,7 @@ void YTMURefreshQueueAfterFadeOff(void) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v16 | Left / fade in seconds\n"
+        @"Crossfade v17 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
@@ -529,6 +633,10 @@ NSString *YTMUCrossfadeStatus(void) {
 %end
 
 %hook YTMPlayerSequencerController
+- (void)setCurrentPlayerTransition:(id)transition playbackConfig:(id)config isInitialPlayback:(BOOL)initial isGaplessTransition:(BOOL)gapless {
+    sequenceOwner = (id)self;
+    %orig;
+}
 - (id)crossfadeTransitionFromSettings {
     id transition = %orig;
     atomic_fetch_add(transition ? &planned : &missing, 1);
@@ -592,6 +700,7 @@ static BOOL tryDualPlayback(id current, id next) {
     BOOL moved = %orig;
     if (outgoing && incoming && outgoing != incoming) {
         if (moved) {
+            atomic_store(&handoffTime, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
             atomic_store(&lastGain[0], 0);
             atomic_store(&lastGain[1], 0);
             atomic_fetch_add(&handoffs, 1);
@@ -605,6 +714,15 @@ static BOOL tryDualPlayback(id current, id next) {
 %end
 
 %hook MLHAMMultiPlayer
+- (void)clearBackgroundPlayerWithReason:(long long)reason {
+    %orig;
+    if (atomic_load(&handoffs)) recordFade("Background clear", 0, reason, NAN);
+}
+- (BOOL)promoteNextPlayerOnFinishedPlayer:(id)player {
+    BOOL promoted = %orig;
+    recordFade(promoted ? "Next promoted" : "No player promoted", 0, NAN, NAN);
+    return promoted;
+}
 - (id)volumeMultiplierWithContext:(id)context {
     atomic_fetch_add_explicit(&mixerCalls, 1, memory_order_relaxed);
     mixDepth++;
