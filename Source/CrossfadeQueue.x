@@ -9,16 +9,16 @@ static atomic_uint playback, engine, cleared, commits, extended;
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v6 · Calls this session\n"
-        @"Plans %u · Missing %u\n"
+        @"Crossfade v6 | Calls this session\n"
+        @"Plans %u | Missing %u\n"
         @"Playback items with fade %u\n"
-        @"Queue allowed %u · Blocked %u\n"
-        @"Gapless yes %u · No %u\n"
-        @"Engine fades %u · Nil %u\n"
-        @"Commits %u · Extra buffers %u\n"
-        @"Eligible %u · Excluded %u\n"
-        @"Attempts %u · Starts %u\n"
-        @"Drop requests %u · Rejections %u",
+        @"Queue allowed %u | Blocked %u\n"
+        @"Gapless yes %u | No %u\n"
+        @"Engine fades %u | Nil %u\n"
+        @"Commits %u | Extra buffers %u\n"
+        @"Eligible %u | Excluded %u\n"
+        @"Attempts %u | Starts %u\n"
+        @"Drop requests %u | Rejections %u",
         atomic_load(&planned), atomic_load(&missing), atomic_load(&playback),
         atomic_load(&upcoming), atomic_load(&blocked),
         atomic_load(&compatible), atomic_load(&incompatible),
