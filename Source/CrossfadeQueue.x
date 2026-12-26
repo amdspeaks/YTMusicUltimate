@@ -243,6 +243,11 @@ static _Thread_local FadeCommit *currentCommit;
 %hook MLHAMQueuePlayerContext
 - (void)setCrossfadeDuration:(double)duration {
     if (isfinite(duration) && duration > 0 && duration <= 12) {
+        if (YTMUCrossfadeAvailable() && !YTMUCrossfadeQueueEnabled()) {
+            recordFade("Off, cleared stale duration", 0, duration, NAN);
+            %orig(0.0);
+            return;
+        }
         atomic_fetch_add(&armed, 1);
         atomic_store(&lastMs, (unsigned)lround(duration * 1000));
         recordFade("Armed", 0, duration, NAN);
@@ -337,6 +342,10 @@ static __weak id<YTMUScrubSession> recentSequencer;
 @property(nonatomic) BOOL requested;
 @property(nonatomic) BOOL afterFade;
 @property(nonatomic) BOOL offRefresh;
+@property(nonatomic) BOOL watchEnd;
+@property(nonatomic) BOOL endObserved;
+@property(nonatomic) unsigned endSeek;
+@property(nonatomic) unsigned endSerial;
 @property(nonatomic) uint64_t lastRequest;
 @property(nonatomic) double retryLeft;
 @end
@@ -521,8 +530,8 @@ static void recoverClipSwitch(unsigned generation, unsigned seek, id promotedPla
 - (void)didFinishPlaybackForPlaybackTimelineManager:(id)manager;
 @end
 
-// Called from the engine's finished-player callback, never from a timer
-// estimating the end of a song. Allow normal delegate delivery first.
+// Require engine evidence of completion or a changed playing item.
+ // Give native callbacks time to arrive before reconciling either case.
 static void observeNormalEnd(id mixer, id finished, BOOL promoted) {
     unsigned activation = atomic_load(&activationSerial), ends = atomic_load(&finishSerial);
     unsigned seek = atomic_load(&seekSerial), generation = atomic_load(&handoffs);
@@ -538,6 +547,7 @@ static void observeNormalEnd(id mixer, id finished, BOOL promoted) {
         id session = check.session;
         id manager = diagRead(session, @"playbackTimelineManager");
         if (diagRead(manager, @"queuePlayer") != player) return;
+        if (check.endObserved) return;
         if (promoted) {
             recordFade("Off, verify promoted clip", 0, NAN, NAN);
             recoverClipSwitch(generation, seek, player);
@@ -558,9 +568,33 @@ static void observeNormalEnd(id mixer, id finished, BOOL promoted) {
             ![upcoming isKindOfClass:NSString.class] || !upcoming.length || [upcoming isEqual:playing] ||
             [diagRead(local, @"isPlayingAd") boolValue] ||
             ![session respondsToSelector:@selector(didFinishPlaybackForPlaybackTimelineManager:)]) return;
+        check.endObserved = YES;
         recordFade("Off, restore finish notification", 0, NAN, NAN);
         [(id<YTMUFinishObserver>)session didFinishPlaybackForPlaybackTimelineManager:manager];
     });
+}
+
+// A same-player transition can bypass promoteNextPlayerOnFinishedPlayer:.
+// Sample only near the end, and never infer completion from elapsed time.
+static void checkNormalPlayback(void) {
+    id<YTMULocalQueue> local = localPlayer;
+    YTMUSequenceCheck *check = local ? objc_getAssociatedObject(local, &checkKey) : nil;
+    if (!check.watchEnd || check.endObserved) return;
+    if (check.endSerial != atomic_load(&finishSerial) || check.endSeek != atomic_load(&seekSerial) ||
+        YTMUCrossfadeQueueEnabled() || !stillActive(local, check)) {
+        check.watchEnd = NO;
+        return;
+    }
+    id player = diagRead(check.session, @"playbackTimelineManager.queuePlayer");
+    NSString *playing = diagRead(player, @"currentPlayerItem.video.ID");
+    NSString *next = [check.owner upcomingVideoID];
+    NSInteger state = [diagRead(player, @"state") integerValue];
+    BOOL switched = [next isKindOfClass:NSString.class] && next.length && [next isEqual:playing] &&
+                    ![next isEqual:check.trackID];
+    if (!switched && state != 7) return;
+    check.watchEnd = NO;
+    recordFade("Off, observed state / switched", 0, state, switched);
+    observeNormalEnd(player, diagRead(player, @"activePlayerContext.player"), switched);
 }
 
 // Observe the atomic mixer counter even if no corresponding UI callback
@@ -569,6 +603,7 @@ static void watchHandoffs(void) {
     static NSTimer *timer;
     if (timer) return;
     timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *unused) {
+        checkNormalPlayback();
         static unsigned seen;
         unsigned current = atomic_load(&handoffs);
         if (!current || current == seen) return;
@@ -773,6 +808,14 @@ static void requestMissingItem(id<YTMULocalQueue> local, YTMUSequenceCheck *chec
     YTMUSequenceCheck *check = objc_getAssociatedObject(self, &checkKey);
     if (!check || check.video != video) return;
     double left = secondsLeft([check.session activeVideoController], position);
+    if (left > 5) check.watchEnd = NO;
+    if (left >= 0 && left <= 4 && !check.watchEnd && !check.endObserved &&
+        (check.afterFade || check.offRefresh || check.generation) && !YTMUCrossfadeQueueEnabled()) {
+        check.watchEnd = YES;
+        check.endSerial = atomic_load(&finishSerial);
+        check.endSeek = atomic_load(&seekSerial);
+        recordFade("Off, watching end", 0, left, NAN);
+    }
     if (left > 24) {
         check.requested = NO;
         check.retryLeft = 0;
@@ -919,9 +962,12 @@ void YTMURefreshQueueAfterFadeOff(void) {
 %end
 
 NSString *YTMUCrossfadeReport(void) {
+    id mixer = diagRead(recentSequencer, @"playbackTimelineManager.queuePlayer");
+    recordFade("Snapshot mixer ID / state", 0, diagAlias(diagRead(mixer, @"currentPlayerItem.video.ID")),
+               [diagRead(mixer, @"state") integerValue]);
     displaySample("Report snapshot");
     return [NSString stringWithFormat:
-        @"Crossfade v22 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
+        @"Crossfade v23 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
         @"Anonymous IDs within this report. Zero means unavailable for IDs and titles.\n"
         @"Sample headers show handoff count / paired gains. Compare titles separately from track IDs.\n%@",
         (int)YTMUCrossfadeEnabled(), (long)YTMUCrossfadeDuration(), atomic_load(&handoffs),
@@ -930,7 +976,7 @@ NSString *YTMUCrossfadeReport(void) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v22 | Left / fade in seconds\n"
+        @"Crossfade v23 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"
