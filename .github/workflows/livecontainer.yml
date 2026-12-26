@@ -6,7 +6,9 @@ on:
     paths:
       - .github/workflows/livecontainer.yml
       - tools/build.sh
-      - tests/check_livecontainer.py
+      - tests/**
+      - tools/dev.py
+      - tools/report.py
       - Makefile
       - Source/**
       - layout/**
@@ -22,6 +24,10 @@ jobs:
         with:
           path: main
           persist-credentials: false
+
+      - name: Test packaging and report analysis
+        working-directory: main
+        run: python3 -m unittest discover -s tests
 
       - name: Install Linux dependencies
         run: |

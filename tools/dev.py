@@ -154,6 +154,7 @@ def main():
     else:
         sha = output("git", "rev-parse", "HEAD")
         if args.action == "build":
+            subprocess.run([os.sys.executable, "-m", "unittest", "discover", "-s", "tests"], check=True)
             require(not output("git", "status", "--porcelain"), "Commit changes before building HEAD")
         with tempfile.TemporaryDirectory(dir=PACKAGES) as tmp:
             folder = Path(tmp)

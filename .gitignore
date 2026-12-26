@@ -4,3 +4,6 @@
 .vscode/
 packages/
 *.ipa
+
+__pycache__/
+*.pyc
