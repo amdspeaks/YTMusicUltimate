@@ -1,0 +1,2 @@
+tools/build.sh text eol=lf
+tools/Dockerfile text eol=lf
