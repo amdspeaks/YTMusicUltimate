@@ -967,7 +967,7 @@ NSString *YTMUCrossfadeReport(void) {
                [diagRead(mixer, @"state") integerValue]);
     displaySample("Report snapshot");
     return [NSString stringWithFormat:
-        @"Crossfade v23 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
+        @"Crossfade v24 | enabled %d | duration %ld s | handoffs %u | paired gains %u\n"
         @"Anonymous IDs within this report. Zero means unavailable for IDs and titles.\n"
         @"Sample headers show handoff count / paired gains. Compare titles separately from track IDs.\n%@",
         (int)YTMUCrossfadeEnabled(), (long)YTMUCrossfadeDuration(), atomic_load(&handoffs),
@@ -976,7 +976,7 @@ NSString *YTMUCrossfadeReport(void) {
 
 NSString *YTMUCrossfadeStatus(void) {
     return [NSString stringWithFormat:
-        @"Crossfade v23 | Left / fade in seconds\n"
+        @"Crossfade v24 | Left / fade in seconds\n"
         @"Trials %u | Handoffs %u | Failed %u\n"
         @"Paired gains within 100 ms %u\n"
         @"%@\n"

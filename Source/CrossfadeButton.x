@@ -9,6 +9,91 @@
 - (UIView *)actionButton;
 @end
 
+@interface YTMUFadeDurationPanel : UIControl
+@property(nonatomic, strong) UILabel *value;
+@property(nonatomic, strong) UISlider *slider;
+@end
+
+@implementation YTMUFadeDurationPanel
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.48];
+    self.accessibilityViewIsModal = YES;
+    [self addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+
+    UIView *card = [UIView new];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    card.layer.cornerRadius = 22;
+    [self addSubview:card];
+    UILabel *title = [UILabel new];
+    title.text = @"Crossfade duration";
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    title.adjustsFontSizeToFitWidth = YES;
+    title.minimumScaleFactor = 0.75;
+    _value = [UILabel new];
+    _value.font = [UIFont monospacedDigitSystemFontOfSize:18 weight:UIFontWeightSemibold];
+    [_value setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[title, _value]];
+    heading.spacing = 12;
+    _slider = [UISlider new];
+    _slider.minimumValue = 1;
+    _slider.maximumValue = 12;
+    _slider.value = YTMUCrossfadeDuration();
+    _slider.accessibilityLabel = title.text;
+    [_slider addTarget:self action:@selector(updateSeconds) forControlEvents:UIControlEventValueChanged];
+    [self updateSeconds];
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"Cancel" forState:UIControlStateNormal];
+    [cancel addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
+    [done setTitle:@"Done" forState:UIControlStateNormal];
+    done.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    [done addTarget:self action:@selector(saveSeconds) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[cancel, [UIView new], done]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[heading, _slider, actions]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:stack];
+    UILayoutGuide *safe = self.safeAreaLayoutGuide;
+    NSLayoutConstraint *width = [card.widthAnchor constraintEqualToConstant:340];
+    width.priority = 999;
+    [NSLayoutConstraint activateConstraints:@[
+        width, [card.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-32],
+        [card.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:22],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-22],
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:22],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-10],
+        [_slider.heightAnchor constraintEqualToConstant:44],
+        [actions.heightAnchor constraintEqualToConstant:44],
+        [done.widthAnchor constraintGreaterThanOrEqualToConstant:50]
+    ]];
+    return self;
+}
+- (void)updateSeconds {
+    NSInteger seconds = lroundf(self.slider.value);
+    self.value.text = [NSString stringWithFormat:@"%ld s", (long)seconds];
+    self.slider.accessibilityValue = self.value.text;
+}
+- (void)saveSeconds {
+    NSInteger seconds = lroundf(self.slider.value);
+    if (seconds != YTMUCrossfadeDuration()) YTMUSetCrossfadeDuration(seconds);
+    [self cancel];
+}
+- (void)cancel {
+    [self removeFromSuperview];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (BOOL)accessibilityPerformEscape {
+    [self cancel];
+    return YES;
+}
+@end
+
 @interface YTMUFadeButton : UIButton
 @property(nonatomic, strong) UIView *pill;
 @property(nonatomic, strong) UILabel *valueLabel;
@@ -19,7 +104,14 @@
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.accessibilityLabel = @"Crossfade";
-    self.accessibilityHint = @"Double tap to toggle. Set the duration in Player Settings.";
+    self.accessibilityHint = @"Double tap to toggle. Hold to change duration.";
+    self.accessibilityCustomActions = @[[[UIAccessibilityCustomAction alloc]
+        initWithName:@"Change crossfade duration" target:self selector:@selector(showDuration)]];
+    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(holdFade:)];
+    hold.minimumPressDuration = 0.45;
+    hold.cancelsTouchesInView = YES;
+    [self addGestureRecognizer:hold];
     _pill = [UIView new];
     _pill.userInteractionEnabled = NO;
     _pill.layer.cornerRadius = 14;
@@ -68,6 +160,23 @@
     self.curves.tintColor = self.valueLabel.textColor = on ? UIColor.blackColor : UIColor.whiteColor;
     self.valueLabel.text = on ? [NSString stringWithFormat:@"%lds", (long)seconds] : @"Off";
     self.accessibilityValue = on ? [NSString stringWithFormat:@"On, %ld seconds", (long)seconds] : @"Off";
+}
+- (void)holdFade:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    [self cancelTrackingWithEvent:nil];
+    self.highlighted = NO;
+    if ([self showDuration]) [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+}
+- (BOOL)showDuration {
+    UIWindow *window = self.window;
+    if (!window) return NO;
+    for (UIView *child in window.subviews)
+        if ([child isKindOfClass:YTMUFadeDurationPanel.class]) return NO;
+    YTMUFadeDurationPanel *panel = [[YTMUFadeDurationPanel alloc] initWithFrame:window.bounds];
+    panel.overrideUserInterfaceStyle = self.traitCollection.userInterfaceStyle;
+    [window addSubview:panel];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, panel.slider);
+    return YES;
 }
 - (void)toggleFade {
     YTMUSetCrossfadeEnabled(!YTMUCrossfadeEnabled());
